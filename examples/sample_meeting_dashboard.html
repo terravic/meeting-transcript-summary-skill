@@ -50,7 +50,6 @@
       --viz-indigo-text: #4338CA;
       --viz-emerald-text: #047857;
       --viz-rose-text: #BE123C;
-      --viz-active-bg: #0F766E;
     }
 
     * {
@@ -1205,13 +1204,47 @@
       ]
     };
 
+    const SVG_NS = 'http://www.w3.org/2000/svg';
     const PALETTE = ['#0D9488', '#4F46E5', '#059669', '#D97706', '#E11D48'];
+    const PALETTE_TEXT_VAR = {
+      '#0D9488': 'var(--viz-teal-text)',
+      '#D97706': 'var(--viz-amber-text)',
+      '#4F46E5': 'var(--viz-indigo-text)',
+      '#059669': 'var(--viz-emerald-text)',
+      '#E11D48': 'var(--viz-rose-text)'
+    };
+    const SOLID_HIGH_CONTRAST_BG = {
+      '#0D9488': '#0F766E',
+      '#D97706': '#B45309',
+      '#4F46E5': '#4338CA',
+      '#059669': '#047857',
+      '#E11D48': '#BE123C'
+    };
+    const PLACEHOLDER_DATES = new Set(['', 'YYYY-MM-DD', 'Not Specified', '[Not Specified]']);
+    const CRITICAL_STATE = {
+      UNASSIGNED_BLOCKER: 'UNASSIGNED BLOCKER',
+      HARD_GATE: 'HARD GATE'
+    };
+    const GRAPH_PHYSICS = {
+      MIN_ZOOM: 0.4,
+      MAX_ZOOM: 2.75,
+      PADDING: 28,
+      REPULSE_RANGE_SQ: 620 * 620,
+      REPULSE_STRENGTH: -18000,
+      REPULSE_SOFTENING: 1400,
+      DAMPING: 0.8,
+      ROOT_PULL: 0.08,
+      NODE_PULL: 0.005,
+      SETTLE_SPEED_SQ: 0.01,
+      EDGE_LABEL_WIDTH: 72,
+      EDGE_LABEL_HEIGHT: 18
+    };
 
     function hexToRgba(hex, alpha) {
-      const clean = sanitizeHexColor(hex, '#0D9488').replace('#', '');
-      const r = parseInt(clean.substring(0, 2), 16) || 13;
-      const g = parseInt(clean.substring(2, 4), 16) || 148;
-      const b = parseInt(clean.substring(4, 6), 16) || 136;
+      const clean = sanitizeHexColor(hex, '#0D9488').slice(1);
+      const r = parseInt(clean.slice(0, 2), 16);
+      const g = parseInt(clean.slice(2, 4), 16);
+      const b = parseInt(clean.slice(4, 6), 16);
       return `rgba(${r}, ${g}, ${b}, ${alpha})`;
     }
 
@@ -1229,35 +1262,14 @@
       return /^#[0-9A-Fa-f]{6}$/.test(str) ? str : (fallback || '#0D9488');
     }
 
-    function resolveTextAccentColor(hexColor, isLight) {
+    function resolveTextAccentColor(hexColor) {
       const key = sanitizeHexColor(hexColor, '#0D9488').toUpperCase();
-      const mapLight = {
-        '#0D9488': '#0F766E',
-        '#D97706': '#B45309',
-        '#4F46E5': '#4338CA',
-        '#059669': '#047857',
-        '#E11D48': '#BE123C'
-      };
-      const mapDark = {
-        '#0D9488': '#2DD4BF',
-        '#D97706': '#F59E0B',
-        '#4F46E5': '#818CF8',
-        '#059669': '#34D399',
-        '#E11D48': '#FB7185'
-      };
-      return (isLight ? mapLight[key] : mapDark[key]) || (isLight ? '#0F766E' : '#2DD4BF');
+      return PALETTE_TEXT_VAR[key] || 'var(--viz-teal-text)';
     }
 
     function resolveSolidHighContrastBg(hexColor) {
       const key = sanitizeHexColor(hexColor, '#0D9488').toUpperCase();
-      const mapSolid = {
-        '#0D9488': '#0F766E',
-        '#D97706': '#B45309',
-        '#4F46E5': '#4338CA',
-        '#059669': '#047857',
-        '#E11D48': '#BE123C'
-      };
-      return mapSolid[key] || '#0F766E';
+      return SOLID_HIGH_CONTRAST_BG[key] || '#0F766E';
     }
 
     function sanitizeCsvCell(val) {
@@ -1272,6 +1284,24 @@
       return String(val == null ? '' : val).replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim();
     }
 
+    function resolveDisplayDate(rawDate) {
+      const value = String(rawDate || '').trim();
+      return PLACEHOLDER_DATES.has(value) ? new Date().toISOString().split('T')[0] : value;
+    }
+
+    function isUnassignedAction(act) {
+      return act.assignee === 'Unassigned' || act.criticalState === CRITICAL_STATE.UNASSIGNED_BLOCKER;
+    }
+
+    function svgEl(tag, attrs, text) {
+      const el = document.createElementNS(SVG_NS, tag);
+      if (attrs) {
+        Object.entries(attrs).forEach(([k, v]) => el.setAttribute(k, v));
+      }
+      if (text != null) el.textContent = text;
+      return el;
+    }
+
     function bindTablistKeyboard() {
       const tablist = document.querySelector('[role="tablist"]');
       if (!tablist || tablist.dataset.keyBound === 'true') return;
@@ -1280,85 +1310,89 @@
         const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
         const idx = tabs.indexOf(document.activeElement);
         if (idx === -1) return;
-        let nextIdx = -1;
-        if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
-        else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
-        else if (e.key === 'Home') nextIdx = 0;
-        else if (e.key === 'End') nextIdx = tabs.length - 1;
-        if (nextIdx !== -1) {
-          e.preventDefault();
-          tabs[nextIdx].focus();
-          tabs[nextIdx].click();
+
+        let nextIdx;
+        switch (e.key) {
+          case 'ArrowRight': nextIdx = (idx + 1) % tabs.length; break;
+          case 'ArrowLeft': nextIdx = (idx - 1 + tabs.length) % tabs.length; break;
+          case 'Home': nextIdx = 0; break;
+          case 'End': nextIdx = tabs.length - 1; break;
+          default: return;
         }
+        e.preventDefault();
+        tabs[nextIdx].focus();
+        tabs[nextIdx].click();
       });
     }
 
+    let activeActionSubTab = 'table';
+    let filteredActions = [];
+    let selectedActionOwner = 'all';
+
     function initDashboard(data) {
-      document.getElementById('display-title').innerText = data.meetingTitle;
-      const todayIso = new Date().toISOString().split('T')[0];
-      const meetingDate = (!data.date || data.date === 'YYYY-MM-DD' || data.date === 'Not Specified' || data.date === '[Not Specified]')
-        ? todayIso
-        : data.date;
-      document.getElementById('display-date').innerText = meetingDate;
+      document.getElementById('display-title').textContent = data.meetingTitle || 'Evaluation Dashboard';
+      document.getElementById('display-date').textContent = resolveDisplayDate(data.date);
 
-      const pContainer = document.getElementById('display-participants');
-      pContainer.innerHTML = (data.participants || []).map(p => `<span class="participant-item">${escapeHtml(p)}</span>`).join('');
+      document.getElementById('display-participants').innerHTML = (data.participants || [])
+        .map(p => `<span class="participant-item">${escapeHtml(p)}</span>`)
+        .join('');
 
-      document.getElementById('kpi-decisions').innerText = data.metrics.decisionsCount;
-      document.getElementById('kpi-topics').innerText = data.metrics.topicsCount;
-      document.getElementById('kpi-actions').innerText = data.metrics.actionsCount;
-      document.getElementById('kpi-cutover').innerText = data.metrics.targetCutover || 'TBD';
+      const topics = data.topics || [];
+      const actions = data.actionItems || [];
 
-      document.getElementById('display-objective').innerText = data.executiveSummary.objective;
-      document.getElementById('display-decisions').innerHTML = data.executiveSummary.decisions.map(d => `<li>${escapeHtml(d)}</li>`).join('');
-      document.getElementById('display-impacts').innerHTML = data.executiveSummary.impacts.map(i => `<li>${escapeHtml(i)}</li>`).join('');
-      document.getElementById('display-risks').innerHTML = data.executiveSummary.risks.map(r => `<li>${escapeHtml(r)}</li>`).join('');
+      const metrics = data.metrics || {};
+      const summary = data.executiveSummary || {};
+      document.getElementById('kpi-decisions').textContent = metrics.decisionsCount ?? (summary.decisions || []).length;
+      document.getElementById('kpi-topics').textContent = metrics.topicsCount ?? topics.length;
+      document.getElementById('kpi-actions').textContent = metrics.actionsCount ?? actions.length;
+      document.getElementById('kpi-cutover').textContent = metrics.targetCutover || 'TBD';
 
-      renderBenchmarkChart(data);
-      renderCoverageHeatmap(data);
-      renderRelationshipNodeMap(data.topics, data.relationships);
-      populateOwnerDropdown(data.actionItems);
+      document.getElementById('display-objective').textContent = summary.objective || '';
+      document.getElementById('display-decisions').innerHTML = (summary.decisions || []).map(d => `<li>${escapeHtml(d)}</li>`).join('');
+      document.getElementById('display-impacts').innerHTML = (summary.impacts || []).map(i => `<li>${escapeHtml(i)}</li>`).join('');
+      document.getElementById('display-risks').innerHTML = (summary.risks || []).map(r => `<li>${escapeHtml(r)}</li>`).join('');
+
+      renderBenchmarkChart();
+      renderCoverageHeatmap();
+      renderRelationshipNodeMap(topics, data.relationships || [], { autoAnimate: false });
+      populateOwnerDropdown(actions);
       applyActionFilters();
-      renderTopicAccordions(data.topics);
+      renderTopicAccordions(topics);
     }
 
     function renderBenchmarkChart() {
       const container = document.getElementById('benchmark-chart-container');
       if (!container) return;
-      const isLight = document.documentElement.getAttribute('data-theme') === 'light';
-      const gridColor = isLight ? '#E7E5E4' : '#292A30';
-      const textPrimary = isLight ? '#1C1917' : '#ECE8E2';
-      const textSecondary = isLight ? '#57534E' : '#9A9895';
 
       container.innerHTML = `
         <svg viewBox="0 0 560 220" width="100%" height="220" role="img" aria-label="Monthly TCO, Wire Size, and Latency Benchmarks">
-          <line x1="140" y1="28" x2="530" y2="28" stroke="${gridColor}" stroke-width="1" />
-          <line x1="140" y1="68" x2="530" y2="68" stroke="${gridColor}" stroke-width="1" />
-          <line x1="140" y1="116" x2="530" y2="116" stroke="${gridColor}" stroke-width="1" />
-          <line x1="140" y1="156" x2="530" y2="156" stroke="${gridColor}" stroke-width="1" />
-          <line x1="140" y1="196" x2="530" y2="196" stroke="${gridColor}" stroke-width="1" />
+          <line x1="140" y1="28" x2="530" y2="28" stroke="var(--chart-grid)" stroke-width="1" />
+          <line x1="140" y1="68" x2="530" y2="68" stroke="var(--chart-grid)" stroke-width="1" />
+          <line x1="140" y1="116" x2="530" y2="116" stroke="var(--chart-grid)" stroke-width="1" />
+          <line x1="140" y1="156" x2="530" y2="156" stroke="var(--chart-grid)" stroke-width="1" />
+          <line x1="140" y1="196" x2="530" y2="196" stroke="var(--chart-grid)" stroke-width="1" />
 
-          <text x="8" y="33" fill="${textSecondary}" font-family="ui-monospace, monospace" font-size="11">Self-Hosted TCO</text>
+          <text x="8" y="33" fill="var(--text-secondary)" font-family="ui-monospace, monospace" font-size="11">Self-Hosted TCO</text>
           <rect x="140" y="18" width="340" height="18" rx="3" fill="#D97706" />
-          <text x="488" y="31" fill="${textPrimary}" font-family="ui-monospace, monospace" font-size="11" font-weight="600">$22,700/mo</text>
+          <text x="488" y="31" fill="var(--text-primary)" font-family="ui-monospace, monospace" font-size="11" font-weight="600">$22,700/mo</text>
 
-          <text x="8" y="65" fill="${textSecondary}" font-family="ui-monospace, monospace" font-size="11">Cloud Managed TCO</text>
+          <text x="8" y="65" fill="var(--text-secondary)" font-family="ui-monospace, monospace" font-size="11">Cloud Managed TCO</text>
           <rect x="140" y="50" width="177" height="18" rx="3" fill="#0D9488" />
-          <text x="325" y="63" fill="${resolveTextAccentColor('#0D9488', isLight)}" font-family="ui-monospace, monospace" font-size="11" font-weight="600">$11,800/mo (-28%)</text>
+          <text x="325" y="63" fill="var(--viz-teal-text)" font-family="ui-monospace, monospace" font-size="11" font-weight="600">$11,800/mo (-28%)</text>
 
-          <text x="8" y="113" fill="${textSecondary}" font-family="ui-monospace, monospace" font-size="11">Unvalidated JSON</text>
+          <text x="8" y="113" fill="var(--text-secondary)" font-family="ui-monospace, monospace" font-size="11">Unvalidated JSON</text>
           <rect x="140" y="98" width="300" height="16" rx="3" fill="#4F46E5" fill-opacity="0.45" />
-          <text x="448" y="110" fill="${textSecondary}" font-family="ui-monospace, monospace" font-size="11">100% Baseline</text>
+          <text x="448" y="110" fill="var(--text-secondary)" font-family="ui-monospace, monospace" font-size="11">100% Baseline</text>
 
-          <text x="8" y="143" fill="${textSecondary}" font-family="ui-monospace, monospace" font-size="11">Protobuf v3 Wire</text>
+          <text x="8" y="143" fill="var(--text-secondary)" font-family="ui-monospace, monospace" font-size="11">Protobuf v3 Wire</text>
           <rect x="140" y="128" width="174" height="16" rx="3" fill="#059669" />
-          <text x="322" y="140" fill="${resolveTextAccentColor('#059669', isLight)}" font-family="ui-monospace, monospace" font-size="11" font-weight="600">58% (-42% Size)</text>
+          <text x="322" y="140" fill="var(--viz-emerald-text)" font-family="ui-monospace, monospace" font-size="11" font-weight="600">58% (-42% Size)</text>
 
-          <text x="8" y="191" fill="${textSecondary}" font-family="ui-monospace, monospace" font-size="11">Latency (65k QPS)</text>
+          <text x="8" y="191" fill="var(--text-secondary)" font-family="ui-monospace, monospace" font-size="11">Latency (65k QPS)</text>
           <rect x="140" y="176" width="140" height="16" rx="3" fill="#059669" />
           <rect x="280" y="176" width="120" height="16" rx="3" fill="#0D9488" />
           <line x1="440" y1="168" x2="440" y2="202" stroke="#E11D48" stroke-width="2" stroke-dasharray="3 2" />
-          <text x="448" y="189" fill="${resolveTextAccentColor('#E11D48', isLight)}" font-family="ui-monospace, monospace" font-size="10.5" font-weight="600">14ms Avg / 26ms p99 (SLA 30ms)</text>
+          <text x="448" y="189" fill="var(--viz-rose-text)" font-family="ui-monospace, monospace" font-size="10.5" font-weight="600">14ms Avg / 26ms p99 (SLA 30ms)</text>
         </svg>
       `;
     }
@@ -1400,33 +1434,37 @@
         ]}
       ];
 
-      const alphaByLevel = { 0: 0.04, 1: 0.16, 2: 0.32, 3: 0.78 };
+      const alphaByLevel = { 0: 0.04, 1: 0.12, 2: 0.20, 3: 1.0 };
+      const tierByLevel = { 0: 'NONE', 1: 'LOW', 2: 'MED', 3: 'HIGH' };
 
       container.innerHTML = `
         <table class="heatmap-table">
           <thead>
             <tr>
-              <th>Owner</th>
-              <th>Platform</th>
-              <th>Protobuf</th>
-              <th>CMEK / VPC</th>
-              <th>Cutover</th>
+              <th scope="col">Owner</th>
+              <th scope="col">Platform</th>
+              <th scope="col">Protobuf</th>
+              <th scope="col">CMEK / VPC</th>
+              <th scope="col">Cutover</th>
             </tr>
           </thead>
           <tbody>
             ${matrixRows.map(row => `
               <tr>
-                <td style="font-weight: 600; color: ${row.owner === 'Unassigned' ? 'var(--viz-rose)' : 'var(--text-primary)'};">
-                  ${row.owner}
+                <td style="font-weight: 600; color: ${row.owner === 'Unassigned' ? 'var(--viz-rose-text)' : 'var(--text-primary)'};">
+                  ${escapeHtml(row.owner)}${row.owner === 'Unassigned' ? ' [GAP]' : ''}
                 </td>
                 ${row.scores.map(cell => {
-                  const bg = hexToRgba(cell.color, alphaByLevel[cell.level]);
+                  const bg = cell.level === 3
+                    ? resolveSolidHighContrastBg(cell.color)
+                    : hexToRgba(cell.color, alphaByLevel[cell.level]);
                   const textCol = cell.level === 3 ? '#FFFFFF' : 'var(--text-primary)';
+                  const tierPrefix = cell.level === 0 ? '' : `[${row.owner === 'Unassigned' ? 'GAP' : tierByLevel[cell.level]}] `;
                   return `
                     <td>
-                      <div class="heatmap-cell" style="background-color: ${bg}; color: ${textCol};" onclick="inspectFromMatrix('${row.owner}')">
-                        ${cell.label}
-                      </div>
+                      <button type="button" class="heatmap-cell" style="background-color: ${bg}; color: ${textCol};" data-owner="${escapeHtml(row.owner)}" data-topic="${escapeHtml(cell.topic)}">
+                        ${escapeHtml(tierPrefix + cell.label)}
+                      </button>
                     </td>
                   `;
                 }).join('')}
@@ -1435,6 +1473,14 @@
           </tbody>
         </table>
       `;
+
+      if (container.dataset.clickBound !== 'true') {
+        container.dataset.clickBound = 'true';
+        container.addEventListener('click', (e) => {
+          const btn = e.target.closest ? e.target.closest('.heatmap-cell') : null;
+          if (btn) inspectFromMatrix(btn.getAttribute('data-owner') || '');
+        });
+      }
     }
 
     function inspectFromMatrix(ownerName) {
@@ -1458,12 +1504,16 @@
       btn.setAttribute('aria-selected', 'true');
       btn.setAttribute('tabindex', '0');
       document.getElementById('tab-' + tabKey).classList.add('active');
+
       if (tabKey === 'graph') {
-        renderRelationshipNodeMap(MEETING_DATA.topics, MEETING_DATA.relationships);
+        onGraphTabShown();
+      } else {
+        stopGraphAnimation();
       }
     }
 
     function switchActionSubTab(subKey, btn) {
+      activeActionSubTab = subKey;
       document.querySelectorAll('.view-btn').forEach(b => {
         b.classList.remove('active');
         b.setAttribute('aria-pressed', 'false');
@@ -1472,6 +1522,7 @@
       btn.setAttribute('aria-pressed', 'true');
       document.getElementById('subview-table').style.display = subKey === 'table' ? 'block' : 'none';
       document.getElementById('subview-kanban').style.display = subKey === 'kanban' ? 'grid' : 'none';
+      renderActiveActionSubview();
     }
 
     function populateOwnerDropdown(actions) {
@@ -1479,43 +1530,53 @@
       if (!select) return;
       select.innerHTML = '<option value="all">All Owners</option>';
       const uniqueOwners = [...new Set(actions.map(a => a.assignee))].filter(Boolean);
+      const frag = document.createDocumentFragment();
       uniqueOwners.forEach(owner => {
         const opt = document.createElement('option');
         opt.value = owner;
         opt.textContent = owner;
-        select.appendChild(opt);
+        frag.appendChild(opt);
       });
+      select.appendChild(frag);
+    }
+
+    function renderActiveActionSubview() {
+      if (activeActionSubTab === 'kanban') {
+        renderOwnerLanes(filteredActions, selectedActionOwner);
+      } else {
+        renderActionTable(filteredActions);
+      }
     }
 
     function applyActionFilters() {
       const searchInput = document.getElementById('action-search-input');
       const ownerSelect = document.getElementById('action-owner-select');
       const query = (searchInput ? searchInput.value : '').toLowerCase().trim();
-      const selectedOwner = ownerSelect ? ownerSelect.value : 'all';
+      selectedActionOwner = ownerSelect ? ownerSelect.value : 'all';
 
-      const filtered = (MEETING_DATA.actionItems || []).filter(item => {
-        const matchesOwner = selectedOwner === 'all' || item.assignee === selectedOwner;
-        const matchesQuery = !query ||
-          item.description.toLowerCase().includes(query) ||
-          item.assignee.toLowerCase().includes(query) ||
-          item.deadline.toLowerCase().includes(query) ||
-          (item.deliverable && item.deliverable.toLowerCase().includes(query));
-        return matchesOwner && matchesQuery;
+      const allActions = MEETING_DATA.actionItems || [];
+      filteredActions = allActions.filter(item => {
+        const matchesOwner = selectedActionOwner === 'all' || item.assignee === selectedActionOwner;
+        if (!matchesOwner) return false;
+        if (!query) return true;
+        return (item.description || '').toLowerCase().includes(query) ||
+          (item.assignee || '').toLowerCase().includes(query) ||
+          (item.deadline || '').toLowerCase().includes(query) ||
+          (item.deliverable || '').toLowerCase().includes(query);
       });
 
-      renderActionTable(filtered);
-      renderOwnerLanes(filtered, selectedOwner);
+      renderActiveActionSubview();
 
       const countBadge = document.getElementById('action-count-text');
       if (countBadge) {
-        countBadge.innerText = `${filtered.length} / ${MEETING_DATA.actionItems.length} rows`;
+        countBadge.textContent = `${filteredActions.length} / ${allActions.length} rows`;
       }
     }
 
-    let graphState = {
+    const graphState = {
       nodes: [],
+      nodeMap: new Map(),
       links: [],
-      activeTopicId: null,
       zoom: 1.0,
       panX: 0,
       panY: 0,
@@ -1523,43 +1584,53 @@
       panStartX: 0,
       panStartY: 0,
       draggedNode: null,
+      dragStartX: 0,
+      dragStartY: 0,
       hasDraggedMoved: false,
+      dragMovedThisFrame: false,
+      lastFocusedNodeEl: null,
+      svgRect: null,
+      viewportEl: null,
       animId: null,
       ticksRemaining: 0,
       cx: 420,
       cy: 300,
-      width: 840,
-      height: 600,
-      isInitialized: false
+      isInitialized: false,
+      isRendered: false,
+      needsInitialLayout: false
     };
 
     function updateGraphViewportTransform() {
-      const vp = document.getElementById('graph-viewport');
-      if (vp) {
-        vp.setAttribute('transform', `translate(${graphState.panX}, ${graphState.panY}) scale(${graphState.zoom})`);
+      if (graphState.viewportEl) {
+        graphState.viewportEl.setAttribute('transform', `translate(${graphState.panX}, ${graphState.panY}) scale(${graphState.zoom})`);
       }
     }
 
-    function graphZoomIn() {
+    function stopGraphAnimation() {
+      if (graphState.animId) {
+        cancelAnimationFrame(graphState.animId);
+        graphState.animId = null;
+      }
+    }
+
+    function zoomGraphAt(factor, pivotX, pivotY) {
       const svg = document.getElementById('graph-svg');
-      const cx = (svg ? svg.clientWidth : 840) / 2;
-      const cy = (svg ? svg.clientHeight : 600) / 2;
-      const newZoom = Math.min(2.75, graphState.zoom * 1.2);
-      graphState.panX = cx - (cx - graphState.panX) * (newZoom / graphState.zoom);
-      graphState.panY = cy - (cy - graphState.panY) * (newZoom / graphState.zoom);
+      const px = pivotX ?? (svg ? svg.clientWidth || 840 : 840) / 2;
+      const py = pivotY ?? (svg ? svg.clientHeight || 600 : 600) / 2;
+      const newZoom = Math.min(GRAPH_PHYSICS.MAX_ZOOM, Math.max(GRAPH_PHYSICS.MIN_ZOOM, graphState.zoom * factor));
+      const ratio = newZoom / graphState.zoom;
+      graphState.panX = px - (px - graphState.panX) * ratio;
+      graphState.panY = py - (py - graphState.panY) * ratio;
       graphState.zoom = newZoom;
       updateGraphViewportTransform();
     }
 
+    function graphZoomIn() {
+      zoomGraphAt(1.2);
+    }
+
     function graphZoomOut() {
-      const svg = document.getElementById('graph-svg');
-      const cx = (svg ? svg.clientWidth : 840) / 2;
-      const cy = (svg ? svg.clientHeight : 600) / 2;
-      const newZoom = Math.max(0.4, graphState.zoom * 0.82);
-      graphState.panX = cx - (cx - graphState.panX) * (newZoom / graphState.zoom);
-      graphState.panY = cy - (cy - graphState.panY) * (newZoom / graphState.zoom);
-      graphState.zoom = newZoom;
-      updateGraphViewportTransform();
+      zoomGraphAt(0.82);
     }
 
     function graphResetZoom() {
@@ -1569,117 +1640,102 @@
       updateGraphViewportTransform();
     }
 
-    function renderRelationshipNodeMap(topics, relationships) {
-      const svg = document.getElementById('graph-svg');
-      const defs = document.getElementById('graph-defs');
-      const gridLayer = document.getElementById('graph-grid-layer');
-      const viewport = document.getElementById('graph-viewport');
-      if (!svg || !viewport) return;
-
-      const w = svg.clientWidth || 880;
-      const h = svg.clientHeight || 600;
-      graphState.width = w;
-      graphState.height = h;
-      graphState.cx = w / 2;
-      graphState.cy = h / 2;
-
-      const isLight = document.documentElement.getAttribute('data-theme') === 'light';
-      const gridStroke = isLight ? '#E7E5E4' : '#292A30';
-      const surfaceFill = isLight ? '#FFFFFF' : '#16171D';
-      const textPrimary = isLight ? '#1C1917' : '#ECE8E2';
-      const textSecondary = isLight ? '#57534E' : '#9A9895';
-
-      if (defs) {
-        defs.innerHTML = PALETTE.map((col, idx) => `
-          <marker id="arrow-${idx}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M 0 1 L 10 5 L 0 9 z" fill="${col}" fill-opacity="0.85"/>
-          </marker>
-        `).join('') + `
-          <pattern id="chart-grid-pattern" width="48" height="48" patternUnits="userSpaceOnUse">
-            <path d="M 48 0 L 0 0 0 48" fill="none" stroke="${gridStroke}" stroke-width="0.75" stroke-opacity="0.65"/>
-          </pattern>
-        `;
+    function onGraphTabShown() {
+      if (!graphState.isRendered) {
+        renderRelationshipNodeMap(MEETING_DATA.topics || [], MEETING_DATA.relationships || [], { autoAnimate: true });
+        return;
       }
-
-      if (gridLayer) {
-        gridLayer.innerHTML = `<rect width="100%" height="100%" fill="url(#chart-grid-pattern)" />`;
+      if (graphState.needsInitialLayout) {
+        const svg = document.getElementById('graph-svg');
+        if (svg && svg.clientWidth && svg.clientHeight) {
+          const newCx = svg.clientWidth / 2;
+          const newCy = svg.clientHeight / 2;
+          const dx = newCx - graphState.cx;
+          const dy = newCy - graphState.cy;
+          graphState.cx = newCx;
+          graphState.cy = newCy;
+          if (dx !== 0 || dy !== 0) {
+            graphState.nodes.forEach(n => { n.x += dx; n.y += dy; });
+          }
+        }
+        graphState.needsInitialLayout = false;
+        wakeLayoutCalculation(120);
+      } else if (graphState.ticksRemaining > 0) {
+        wakeLayoutCalculation(graphState.ticksRemaining);
       }
+    }
 
+    function buildGraphModel(topics, relationships, width, height) {
+      const cx = width / 2;
+      const cy = height / 2;
       const nodes = [];
-      const nodeMap = {};
+      const nodeMap = new Map();
+      const links = [];
 
+      const summary = MEETING_DATA.executiveSummary || {};
       const rootNode = {
         id: 'root',
         title: 'Migration Core Objective',
         shortTitle: 'CORE GOAL',
         color: '#0D9488',
         paletteIdx: 0,
-        x: graphState.cx,
-        y: graphState.cy,
+        x: cx,
+        y: cy,
         vx: 0,
         vy: 0,
         r: 50,
         isRoot: true,
         topicData: {
-          title: MEETING_DATA.meetingTitle,
-          context: MEETING_DATA.executiveSummary.objective,
-          explanation: MEETING_DATA.executiveSummary.decisions.join(' '),
-          rationale: MEETING_DATA.executiveSummary.impacts.join(' '),
-          conclusion: 'Target cutover: ' + MEETING_DATA.metrics.targetCutover
+          title: MEETING_DATA.meetingTitle || 'Core Objective',
+          context: summary.objective || '',
+          explanation: (summary.decisions || []).join(' '),
+          rationale: (summary.impacts || []).join(' '),
+          conclusion: 'Target cutover: ' + ((MEETING_DATA.metrics && MEETING_DATA.metrics.targetCutover) || 'TBD')
         }
       };
       nodes.push(rootNode);
-      nodeMap['root'] = rootNode;
+      nodeMap.set('root', rootNode);
 
-      const radius = Math.max(Math.min(w, h) * 0.36, 210);
+      const radius = Math.max(Math.min(width, height) * 0.36, 210);
       const angleStep = (2 * Math.PI) / (topics.length || 1);
 
-      topics.forEach((t, idx) => {
-        const id = t.id || `topic-${idx + 1}`;
+      topics.forEach((topic, idx) => {
+        const id = topic.id || `topic-${idx + 1}`;
         const angle = idx * angleStep - Math.PI / 4;
         const pIdx = (idx + 1) % PALETTE.length;
-        const nodeColor = sanitizeHexColor(t.color, PALETTE[pIdx]);
+        const nodeColor = sanitizeHexColor(topic.color, PALETTE[pIdx]);
+        const matchedIdx = PALETTE.indexOf(nodeColor.toUpperCase());
         const node = {
-          id: id,
-          title: t.title,
-          shortTitle: t.shortTitle || t.title.split(' ').slice(0, 2).join(' '),
+          id,
+          title: topic.title || '',
+          shortTitle: topic.shortTitle || (topic.title || '').split(' ').slice(0, 2).join(' '),
           color: nodeColor,
-          paletteIdx: PALETTE.indexOf(nodeColor) !== -1 ? PALETTE.indexOf(nodeColor) : pIdx,
-          x: graphState.cx + radius * Math.cos(angle),
-          y: graphState.cy + radius * Math.sin(angle),
+          paletteIdx: matchedIdx !== -1 ? matchedIdx : pIdx,
+          x: cx + radius * Math.cos(angle),
+          y: cy + radius * Math.sin(angle),
           vx: 0,
           vy: 0,
           r: 46,
           isRoot: false,
-          topicData: t
+          topicData: topic
         };
         nodes.push(node);
-        nodeMap[id] = node;
+        nodeMap.set(id, node);
+        links.push({
+          from: rootNode,
+          to: node,
+          isRadial: true,
+          color: node.color,
+          targetDist: 215,
+          strength: 0.03
+        });
       });
 
-      const links = [];
-      topics.forEach((t, idx) => {
-        const id = t.id || `topic-${idx + 1}`;
-        const targetNode = nodeMap[id];
-        if (targetNode) {
-          links.push({
-            id: `link-root-${id}`,
-            from: rootNode,
-            to: targetNode,
-            isRadial: true,
-            color: targetNode.color,
-            targetDist: 215,
-            strength: 0.03
-          });
-        }
-      });
-
-      (relationships || []).forEach((rel, rIdx) => {
-        const fromNode = nodeMap[rel.from];
-        const toNode = nodeMap[rel.to];
+      (relationships || []).forEach(rel => {
+        const fromNode = nodeMap.get(rel.from);
+        const toNode = nodeMap.get(rel.to);
         if (fromNode && toNode) {
           links.push({
-            id: `link-rel-${rIdx}`,
             from: fromNode,
             to: toNode,
             label: rel.label,
@@ -1692,7 +1748,72 @@
         }
       });
 
+      return { nodes, nodeMap, links };
+    }
+
+    function createGraphNodeElement(node) {
+      const nodeG = svgEl('g', {
+        class: 'node-group',
+        tabindex: '0',
+        role: 'button',
+        'data-node-id': node.id,
+        'aria-label': `Inspect topic: ${node.title || node.shortTitle}`
+      });
+
+      if (node.isRoot) {
+        nodeG.innerHTML = `
+          <circle cx="0" cy="0" r="${node.r}" fill="#0F766E" stroke="var(--text-primary)" stroke-width="2"/>
+          <text x="0" y="3" text-anchor="middle" fill="#FFFFFF" font-family="ui-monospace, monospace" font-size="10" font-weight="600">CORE GOAL</text>
+        `;
+      } else {
+        const words = String(node.shortTitle || '').split(' ');
+        const splitIdx = Math.ceil(words.length / 2);
+        const line1 = escapeHtml(words.slice(0, splitIdx).join(' '));
+        const line2 = escapeHtml(words.slice(splitIdx).join(' '));
+        const safeColor = sanitizeHexColor(node.color, '#0D9488');
+        nodeG.innerHTML = `
+          <circle cx="0" cy="0" r="${node.r}" fill="var(--bg-surface)" stroke="${safeColor}" stroke-width="2.5"/>
+          <circle cx="0" cy="0" r="${node.r - 5}" fill="${hexToRgba(safeColor, 0.1)}" stroke="none"/>
+          <text x="0" y="${line2 ? -3 : 3}" text-anchor="middle" fill="var(--text-primary)" font-family="system-ui, sans-serif" font-size="10.5" font-weight="600">${line1}</text>
+          ${line2 ? `<text x="0" y="11" text-anchor="middle" fill="var(--text-secondary)" font-family="system-ui, sans-serif" font-size="9.5" font-weight="500">${line2}</text>` : ''}
+        `;
+      }
+      return nodeG;
+    }
+
+    function renderRelationshipNodeMap(topics, relationships, options = {}) {
+      const svg = document.getElementById('graph-svg');
+      const defs = document.getElementById('graph-defs');
+      const gridLayer = document.getElementById('graph-grid-layer');
+      const viewport = document.getElementById('graph-viewport');
+      if (!svg || !viewport) return;
+
+      stopGraphAnimation();
+      const width = svg.clientWidth || 880;
+      const height = svg.clientHeight || 600;
+      graphState.cx = width / 2;
+      graphState.cy = height / 2;
+      graphState.viewportEl = viewport;
+
+      if (defs) {
+        defs.innerHTML = PALETTE.map((col, idx) => `
+          <marker id="arrow-${idx}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="${col}" fill-opacity="0.85"/>
+          </marker>
+        `).join('') + `
+          <pattern id="chart-grid-pattern" width="48" height="48" patternUnits="userSpaceOnUse">
+            <path d="M 48 0 L 0 0 0 48" fill="none" stroke="var(--chart-grid)" stroke-width="0.75" stroke-opacity="0.65"/>
+          </pattern>
+        `;
+      }
+
+      if (gridLayer) {
+        gridLayer.innerHTML = '<rect id="graph-grid-bg" width="100%" height="100%" fill="url(#chart-grid-pattern)" />';
+      }
+
+      const { nodes, nodeMap, links } = buildGraphModel(topics, relationships, width, height);
       graphState.nodes = nodes;
+      graphState.nodeMap = nodeMap;
       graphState.links = links;
 
       viewport.innerHTML = `
@@ -1701,120 +1822,84 @@
         <g id="graph-nodes-layer"></g>
       `;
 
-      const linksLayer = document.getElementById('graph-links-layer');
-      const edgesLayer = document.getElementById('graph-edges-layer');
-      const nodesLayer = document.getElementById('graph-nodes-layer');
+      const linksFrag = document.createDocumentFragment();
+      const edgesFrag = document.createDocumentFragment();
+      const nodesFrag = document.createDocumentFragment();
 
       links.forEach(link => {
         if (link.isRadial) {
-          const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
-          line.setAttribute('stroke', hexToRgba(link.color, 0.35));
-          line.setAttribute('stroke-width', '1.5');
-          line.setAttribute('stroke-dasharray', '4 4');
-          linksLayer.appendChild(line);
+          const line = svgEl('line', {
+            stroke: hexToRgba(link.color, 0.35),
+            'stroke-width': '1.5',
+            'stroke-dasharray': '4 4'
+          });
+          linksFrag.appendChild(line);
           link.domLine = line;
-        } else {
-          const edgeG = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-          edgeG.setAttribute('class', 'edge-group');
-
-          const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
-          line.setAttribute('stroke', hexToRgba(link.color, 0.55));
-          line.setAttribute('stroke-width', '2');
-          line.setAttribute('marker-end', `url(#arrow-${link.paletteIdx})`);
-          edgeG.appendChild(line);
-
-          let labelBgRect = null;
-          let labelTextEl = null;
-
-          if (link.label) {
-            labelBgRect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-            labelBgRect.setAttribute('width', 72);
-            labelBgRect.setAttribute('height', 18);
-            labelBgRect.setAttribute('rx', 4);
-            labelBgRect.setAttribute('fill', surfaceFill);
-            labelBgRect.setAttribute('stroke', hexToRgba(link.color, 0.6));
-            labelBgRect.setAttribute('stroke-width', '1');
-            edgeG.appendChild(labelBgRect);
-
-            labelTextEl = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-            labelTextEl.setAttribute('text-anchor', 'middle');
-            labelTextEl.setAttribute('fill', resolveTextAccentColor(link.color, isLight));
-            labelTextEl.setAttribute('font-family', 'ui-monospace, monospace');
-            labelTextEl.setAttribute('font-size', '9.5');
-            labelTextEl.setAttribute('font-weight', '600');
-            labelTextEl.textContent = link.label;
-            edgeG.appendChild(labelTextEl);
-          }
-
-          edgesLayer.appendChild(edgeG);
-          link.domG = edgeG;
-          link.domLine = line;
-          link.domRect = labelBgRect;
-          link.domText = labelTextEl;
+          return;
         }
+
+        const edgeG = svgEl('g', { class: 'edge-group' });
+        const line = svgEl('line', {
+          stroke: hexToRgba(link.color, 0.55),
+          'stroke-width': '2',
+          'marker-end': `url(#arrow-${link.paletteIdx})`
+        });
+        edgeG.appendChild(line);
+
+        let labelBgRect = null;
+        let labelTextEl = null;
+        if (link.label) {
+          labelBgRect = svgEl('rect', {
+            width: GRAPH_PHYSICS.EDGE_LABEL_WIDTH,
+            height: GRAPH_PHYSICS.EDGE_LABEL_HEIGHT,
+            rx: 4,
+            fill: 'var(--bg-surface)',
+            stroke: hexToRgba(link.color, 0.6),
+            'stroke-width': '1'
+          });
+          edgeG.appendChild(labelBgRect);
+
+          labelTextEl = svgEl('text', {
+            'text-anchor': 'middle',
+            fill: resolveTextAccentColor(link.color),
+            'font-family': 'ui-monospace, monospace',
+            'font-size': '9.5',
+            'font-weight': '600'
+          }, link.label);
+          edgeG.appendChild(labelTextEl);
+        }
+
+        edgesFrag.appendChild(edgeG);
+        link.domG = edgeG;
+        link.domLine = line;
+        link.domRect = labelBgRect;
+        link.domText = labelTextEl;
       });
 
       nodes.forEach(node => {
-        const nodeG = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-        nodeG.setAttribute('class', 'node-group');
-        nodeG.setAttribute('tabindex', '0');
-        nodeG.setAttribute('role', 'button');
-        nodeG.setAttribute('aria-label', `Inspect topic: ${node.title || node.shortTitle}`);
-
-        if (node.isRoot) {
-          nodeG.innerHTML = `
-            <circle cx="0" cy="0" r="${node.r}" fill="#0F766E" stroke="${textPrimary}" stroke-width="2"/>
-            <text x="0" y="3" text-anchor="middle" fill="#FFFFFF" font-family="ui-monospace, monospace" font-size="10" font-weight="600">CORE GOAL</text>
-          `;
-        } else {
-          const words = String(node.shortTitle || '').split(' ');
-          const line1 = escapeHtml(words.slice(0, Math.ceil(words.length / 2)).join(' '));
-          const line2 = escapeHtml(words.slice(Math.ceil(words.length / 2)).join(' '));
-          const safeColor = sanitizeHexColor(node.color, '#0D9488');
-          nodeG.innerHTML = `
-            <circle cx="0" cy="0" r="${node.r}" fill="${surfaceFill}" stroke="${safeColor}" stroke-width="2.5"/>
-            <circle cx="0" cy="0" r="${node.r - 5}" fill="${hexToRgba(safeColor, 0.1)}" stroke="none"/>
-            <text x="0" y="${line2 ? -3 : 3}" text-anchor="middle" fill="${textPrimary}" font-family="system-ui, sans-serif" font-size="10.5" font-weight="600">${line1}</text>
-            ${line2 ? `<text x="0" y="11" text-anchor="middle" fill="${textSecondary}" font-family="system-ui, sans-serif" font-size="9.5" font-weight="500">${line2}</text>` : ''}
-          `;
-        }
-
-        nodeG.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            graphState.lastFocusedNodeEl = nodeG;
-            selectGraphNode(node);
-          }
-        });
-
-        nodeG.addEventListener('mousedown', (e) => {
-          e.stopPropagation();
-          graphState.draggedNode = node;
-          graphState.dragStartX = e.clientX;
-          graphState.dragStartY = e.clientY;
-          graphState.hasDraggedMoved = false;
-          wakeLayoutCalculation(90);
-        });
-
-        nodeG.addEventListener('click', (e) => {
-          e.stopPropagation();
-          if (!graphState.hasDraggedMoved) {
-            graphState.lastFocusedNodeEl = nodeG;
-            selectGraphNode(node);
-          }
-        });
-
-        nodesLayer.appendChild(nodeG);
+        const nodeG = createGraphNodeElement(node);
+        nodesFrag.appendChild(nodeG);
         node.domG = nodeG;
       });
 
+      document.getElementById('graph-links-layer').appendChild(linksFrag);
+      document.getElementById('graph-edges-layer').appendChild(edgesFrag);
+      document.getElementById('graph-nodes-layer').appendChild(nodesFrag);
+
       if (!graphState.isInitialized) {
-        setupGraphInteractionEvents(svg);
+        setupGraphInteractionEvents(svg, viewport);
         graphState.isInitialized = true;
       }
 
+      graphState.isRendered = true;
       updateGraphViewportTransform();
-      wakeLayoutCalculation(120);
+      syncGraphDom();
+
+      const autoAnimate = options.autoAnimate !== false;
+      graphState.needsInitialLayout = !autoAnimate;
+      if (autoAnimate) {
+        wakeLayoutCalculation(120);
+      }
     }
 
     function wakeLayoutCalculation(ticks) {
@@ -1824,24 +1909,55 @@
       }
     }
 
-    function setupGraphInteractionEvents(svg) {
+    function setupGraphInteractionEvents(svg, viewport) {
       const container = document.getElementById('graph-stage-container');
+
+      const getNodeFromEvent = (e) => {
+        const group = e.target.closest ? e.target.closest('.node-group') : null;
+        if (!group) return null;
+        const node = graphState.nodeMap.get(group.getAttribute('data-node-id'));
+        return node ? { node, group } : null;
+      };
+
+      viewport.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        const hit = getNodeFromEvent(e);
+        if (!hit) return;
+        e.preventDefault();
+        graphState.lastFocusedNodeEl = hit.group;
+        selectGraphNode(hit.node);
+      });
+
+      viewport.addEventListener('mousedown', (e) => {
+        const hit = getNodeFromEvent(e);
+        if (!hit) return;
+        e.stopPropagation();
+        graphState.draggedNode = hit.node;
+        graphState.dragStartX = e.clientX;
+        graphState.dragStartY = e.clientY;
+        graphState.hasDraggedMoved = false;
+        graphState.dragMovedThisFrame = false;
+        graphState.svgRect = svg.getBoundingClientRect();
+      });
+
+      viewport.addEventListener('click', (e) => {
+        const hit = getNodeFromEvent(e);
+        if (!hit) return;
+        e.stopPropagation();
+        if (!graphState.hasDraggedMoved) {
+          graphState.lastFocusedNodeEl = hit.group;
+          selectGraphNode(hit.node);
+        }
+      });
 
       svg.addEventListener('wheel', (e) => {
         e.preventDefault();
         const rect = svg.getBoundingClientRect();
-        const mouseX = e.clientX - rect.left;
-        const mouseY = e.clientY - rect.top;
-        const zoomFactor = e.deltaY < 0 ? 1.12 : 0.89;
-        const newZoom = Math.min(2.75, Math.max(0.4, graphState.zoom * zoomFactor));
-        graphState.panX = mouseX - (mouseX - graphState.panX) * (newZoom / graphState.zoom);
-        graphState.panY = mouseY - (mouseY - graphState.panY) * (newZoom / graphState.zoom);
-        graphState.zoom = newZoom;
-        updateGraphViewportTransform();
+        zoomGraphAt(e.deltaY < 0 ? 1.12 : 0.89, e.clientX - rect.left, e.clientY - rect.top);
       }, { passive: false });
 
       svg.addEventListener('mousedown', (e) => {
-        if (e.target === svg || e.target.tagName === 'rect' || e.target.id === 'graph-viewport') {
+        if (e.target === svg || e.target.id === 'graph-grid-bg' || e.target.id === 'graph-viewport') {
           graphState.isPanning = true;
           graphState.panStartX = e.clientX - graphState.panX;
           graphState.panStartY = e.clientY - graphState.panY;
@@ -1855,16 +1971,15 @@
           graphState.panY = e.clientY - graphState.panStartY;
           updateGraphViewportTransform();
         } else if (graphState.draggedNode) {
-          const dx = e.clientX - graphState.dragStartX;
-          const dy = e.clientY - graphState.dragStartY;
-          if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+          if (Math.abs(e.clientX - graphState.dragStartX) > 3 || Math.abs(e.clientY - graphState.dragStartY) > 3) {
             graphState.hasDraggedMoved = true;
           }
-          const rect = svg.getBoundingClientRect();
+          const rect = graphState.svgRect || svg.getBoundingClientRect();
           graphState.draggedNode.x = (e.clientX - rect.left - graphState.panX) / graphState.zoom;
           graphState.draggedNode.y = (e.clientY - rect.top - graphState.panY) / graphState.zoom;
           graphState.draggedNode.vx = 0;
           graphState.draggedNode.vy = 0;
+          graphState.dragMovedThisFrame = true;
           wakeLayoutCalculation(40);
         }
       });
@@ -1876,55 +1991,50 @@
         }
         if (graphState.draggedNode) {
           graphState.draggedNode = null;
+          graphState.svgRect = null;
+          graphState.dragMovedThisFrame = false;
         }
       });
     }
 
-    function stepNodeLayout() {
-      const nodes = graphState.nodes;
-      const links = graphState.links;
-      const cx = graphState.cx;
-      const cy = graphState.cy;
-
-      if (!nodes || nodes.length === 0 || (graphState.ticksRemaining <= 0 && !graphState.draggedNode)) {
-        graphState.animId = null;
-        return;
-      }
-
-      graphState.ticksRemaining--;
-
-      const padding = 28;
+    function applyNodeRepulsion(nodes, draggedNode) {
       for (let i = 0; i < nodes.length; i++) {
         for (let j = i + 1; j < nodes.length; j++) {
           const n1 = nodes[i];
           const n2 = nodes[j];
           const dx = n2.x - n1.x;
           const dy = n2.y - n1.y;
-          const dist = Math.sqrt(dx * dx + dy * dy) || 0.001;
-          const minDist = n1.r + n2.r + padding;
+          const distSq = dx * dx + dy * dy;
+          const minDist = n1.r + n2.r + GRAPH_PHYSICS.PADDING;
+          if (distSq >= GRAPH_PHYSICS.REPULSE_RANGE_SQ && distSq >= minDist * minDist) {
+            continue;
+          }
+
+          const dist = Math.sqrt(distSq) || 0.001;
+          const nx = dx / dist;
+          const ny = dy / dist;
 
           if (dist < minDist) {
             const overlap = minDist - dist;
-            const nx = dx / dist;
-            const ny = dy / dist;
-            if (n1 === graphState.draggedNode) {
+            if (n1 === draggedNode) {
               n2.x += nx * overlap;
               n2.y += ny * overlap;
-            } else if (n2 === graphState.draggedNode) {
+            } else if (n2 === draggedNode) {
               n1.x -= nx * overlap;
               n1.y -= ny * overlap;
             } else {
-              n1.x -= nx * (overlap * 0.5);
-              n1.y -= ny * (overlap * 0.5);
-              n2.x += nx * (overlap * 0.5);
-              n2.y += ny * (overlap * 0.5);
+              const half = overlap * 0.5;
+              n1.x -= nx * half;
+              n1.y -= ny * half;
+              n2.x += nx * half;
+              n2.y += ny * half;
             }
           }
 
-          if (dist < 620) {
-            const repulse = -18000 / (dist * dist + 1400);
-            const fx = (dx / dist) * repulse;
-            const fy = (dy / dist) * repulse;
+          if (distSq < GRAPH_PHYSICS.REPULSE_RANGE_SQ) {
+            const repulse = GRAPH_PHYSICS.REPULSE_STRENGTH / (distSq + GRAPH_PHYSICS.REPULSE_SOFTENING);
+            const fx = nx * repulse;
+            const fy = ny * repulse;
             n1.vx += fx;
             n1.vy += fy;
             n2.vx -= fx;
@@ -1932,83 +2042,116 @@
           }
         }
       }
+    }
 
+    function applyLinkSprings(links) {
       for (let i = 0; i < links.length; i++) {
-        const l = links[i];
-        const dx = l.to.x - l.from.x;
-        const dy = l.to.y - l.from.y;
+        const link = links[i];
+        const dx = link.to.x - link.from.x;
+        const dy = link.to.y - link.from.y;
         const dist = Math.sqrt(dx * dx + dy * dy) || 0.001;
-        const force = (dist - l.targetDist) * l.strength;
+        const force = (dist - link.targetDist) * link.strength;
         const fx = (dx / dist) * force;
         const fy = (dy / dist) * force;
-        l.from.vx += fx;
-        l.from.vy += fy;
-        l.to.vx -= fx;
-        l.to.vy -= fy;
+        link.from.vx += fx;
+        link.from.vy += fy;
+        link.to.vx -= fx;
+        link.to.vy -= fy;
       }
+    }
 
+    function integrateNodePositions(nodes, cx, cy, draggedNode) {
+      let maxSpeedSq = 0;
       for (let i = 0; i < nodes.length; i++) {
-        const n = nodes[i];
-        const pull = n.isRoot ? 0.08 : 0.005;
-        n.vx += (cx - n.x) * pull;
-        n.vy += (cy - n.y) * pull;
-        n.vx *= 0.8;
-        n.vy *= 0.8;
-        if (n !== graphState.draggedNode) {
-          n.x += n.vx;
-          n.y += n.vy;
+        const node = nodes[i];
+        const pull = node.isRoot ? GRAPH_PHYSICS.ROOT_PULL : GRAPH_PHYSICS.NODE_PULL;
+        node.vx = (node.vx + (cx - node.x) * pull) * GRAPH_PHYSICS.DAMPING;
+        node.vy = (node.vy + (cy - node.y) * pull) * GRAPH_PHYSICS.DAMPING;
+        if (node !== draggedNode) {
+          node.x += node.vx;
+          node.y += node.vy;
+          const speedSq = node.vx * node.vx + node.vy * node.vy;
+          if (speedSq > maxSpeedSq) maxSpeedSq = speedSq;
+        }
+      }
+      return maxSpeedSq;
+    }
+
+    function syncGraphDom() {
+      const halfLabelW = GRAPH_PHYSICS.EDGE_LABEL_WIDTH / 2;
+      const halfLabelH = GRAPH_PHYSICS.EDGE_LABEL_HEIGHT / 2;
+
+      for (let i = 0; i < graphState.links.length; i++) {
+        const link = graphState.links[i];
+        if (link.isRadial && link.domLine) {
+          link.domLine.setAttribute('x1', link.from.x);
+          link.domLine.setAttribute('y1', link.from.y);
+          link.domLine.setAttribute('x2', link.to.x);
+          link.domLine.setAttribute('y2', link.to.y);
+          continue;
+        }
+        if (link.isRadial || !link.domG) continue;
+
+        const dx = link.to.x - link.from.x;
+        const dy = link.to.y - link.from.y;
+        const dist = Math.sqrt(dx * dx + dy * dy) || 0.001;
+        if (dist <= link.from.r + link.to.r) continue;
+
+        const startX = link.from.x + (dx / dist) * link.from.r;
+        const startY = link.from.y + (dy / dist) * link.from.r;
+        const endX = link.to.x - (dx / dist) * link.to.r;
+        const endY = link.to.y - (dy / dist) * link.to.r;
+
+        link.domLine.setAttribute('x1', startX);
+        link.domLine.setAttribute('y1', startY);
+        link.domLine.setAttribute('x2', endX);
+        link.domLine.setAttribute('y2', endY);
+
+        if (link.domRect && link.domText) {
+          const midX = (startX + endX) / 2;
+          const midY = (startY + endY) / 2;
+          link.domRect.setAttribute('x', midX - halfLabelW);
+          link.domRect.setAttribute('y', midY - halfLabelH);
+          link.domText.setAttribute('x', midX);
+          link.domText.setAttribute('y', midY + 3.5);
         }
       }
 
-      for (let i = 0; i < links.length; i++) {
-        const l = links[i];
-        if (l.isRadial && l.domLine) {
-          l.domLine.setAttribute('x1', l.from.x);
-          l.domLine.setAttribute('y1', l.from.y);
-          l.domLine.setAttribute('x2', l.to.x);
-          l.domLine.setAttribute('y2', l.to.y);
-        } else if (!l.isRadial && l.domG) {
-          const dx = l.to.x - l.from.x;
-          const dy = l.to.y - l.from.y;
-          const dist = Math.sqrt(dx * dx + dy * dy) || 0.001;
-          const rFrom = l.from.r || 46;
-          const rTo = l.to.r || 46;
-          if (dist > (rFrom + rTo)) {
-            const startX = l.from.x + (dx / dist) * rFrom;
-            const startY = l.from.y + (dy / dist) * rFrom;
-            const endX = l.to.x - (dx / dist) * rTo;
-            const endY = l.to.y - (dy / dist) * rTo;
-
-            l.domLine.setAttribute('x1', startX);
-            l.domLine.setAttribute('y1', startY);
-            l.domLine.setAttribute('x2', endX);
-            l.domLine.setAttribute('y2', endY);
-
-            if (l.domRect && l.domText) {
-              const midX = (startX + endX) / 2;
-              const midY = (startY + endY) / 2;
-              l.domRect.setAttribute('x', midX - 36);
-              l.domRect.setAttribute('y', midY - 9);
-              l.domText.setAttribute('x', midX);
-              l.domText.setAttribute('y', midY + 3.5);
-            }
-          }
+      for (let i = 0; i < graphState.nodes.length; i++) {
+        const node = graphState.nodes[i];
+        if (node.domG) {
+          node.domG.setAttribute('transform', `translate(${node.x}, ${node.y})`);
         }
       }
+    }
 
-      for (let i = 0; i < nodes.length; i++) {
-        const n = nodes[i];
-        if (n.domG) {
-          n.domG.setAttribute('transform', `translate(${n.x}, ${n.y})`);
-        }
+    function stepNodeLayout() {
+      const { nodes, links, cx, cy, draggedNode } = graphState;
+      if (!nodes.length || graphState.ticksRemaining <= 0) {
+        graphState.animId = null;
+        return;
+      }
+
+      graphState.ticksRemaining--;
+      const movedWhileDragging = graphState.dragMovedThisFrame;
+      graphState.dragMovedThisFrame = false;
+
+      applyNodeRepulsion(nodes, draggedNode);
+      applyLinkSprings(links);
+      const maxSpeedSq = integrateNodePositions(nodes, cx, cy, draggedNode);
+      syncGraphDom();
+
+      if (maxSpeedSq < GRAPH_PHYSICS.SETTLE_SPEED_SQ && !movedWhileDragging) {
+        graphState.ticksRemaining = 0;
+        graphState.animId = null;
+        return;
       }
 
       graphState.animId = requestAnimationFrame(stepNodeLayout);
     }
 
     function selectGraphNode(node) {
-      graphState.activeTopicId = node.id;
-      openInspector(node.topicData);
+      openInspector(node.topicData, true);
 
       const connectedNodeIds = new Set([node.id]);
       graphState.links.forEach(l => {
@@ -2017,38 +2160,25 @@
       });
 
       graphState.nodes.forEach(n => {
-        if (n.domG) {
-          if (connectedNodeIds.has(n.id)) {
-            n.domG.classList.remove('dimmed');
-          } else {
-            n.domG.classList.add('dimmed');
-          }
-        }
+        if (n.domG) n.domG.classList.toggle('dimmed', !connectedNodeIds.has(n.id));
       });
-
       graphState.links.forEach(l => {
-        if (l.domG) {
-          if (l.from.id === node.id || l.to.id === node.id) {
-            l.domG.classList.remove('dimmed');
-          } else {
-            l.domG.classList.add('dimmed');
-          }
-        }
+        if (l.domG) l.domG.classList.toggle('dimmed', l.from.id !== node.id && l.to.id !== node.id);
       });
     }
 
-    function openInspector(topic) {
+    function openInspector(topic, moveFocus = true) {
       if (!topic) return;
-      document.getElementById('inspector-title').innerText = topic.title || 'Topic Detail';
-      document.getElementById('inspector-context').innerText = topic.context || '';
-      document.getElementById('inspector-mechanism').innerText = topic.explanation || '';
-      document.getElementById('inspector-rationale').innerText = topic.rationale || '';
-      document.getElementById('inspector-conclusion').innerText = topic.conclusion || '';
+      document.getElementById('inspector-title').textContent = topic.title || 'Topic Detail';
+      document.getElementById('inspector-context').textContent = topic.context || '';
+      document.getElementById('inspector-mechanism').textContent = topic.explanation || '';
+      document.getElementById('inspector-rationale').textContent = topic.rationale || '';
+      document.getElementById('inspector-conclusion').textContent = topic.conclusion || '';
       const drawer = document.getElementById('inspector-drawer');
       drawer.classList.add('open');
       drawer.setAttribute('aria-hidden', 'false');
       const closeBtn = document.getElementById('inspector-close-btn');
-      if (closeBtn && graphState.lastFocusedNodeEl) closeBtn.focus();
+      if (moveFocus && closeBtn && graphState.lastFocusedNodeEl) closeBtn.focus();
     }
 
     function closeInspector() {
@@ -2059,7 +2189,6 @@
         graphState.lastFocusedNodeEl.focus();
         graphState.lastFocusedNodeEl = null;
       }
-      graphState.activeTopicId = null;
       graphState.nodes.forEach(n => n.domG && n.domG.classList.remove('dimmed'));
       graphState.links.forEach(l => l.domG && l.domG.classList.remove('dimmed'));
     }
@@ -2070,25 +2199,31 @@
         closeInspector();
         return;
       }
+
+      const matchedIds = new Set();
       let firstMatch = null;
       graphState.nodes.forEach(n => {
         const matches = !n.isRoot && (
-          n.title.toLowerCase().includes(q) ||
-          n.shortTitle.toLowerCase().includes(q) ||
-          (n.topicData.context && n.topicData.context.toLowerCase().includes(q)) ||
-          (n.topicData.rationale && n.topicData.rationale.toLowerCase().includes(q))
+          (n.title || '').toLowerCase().includes(q) ||
+          (n.shortTitle || '').toLowerCase().includes(q) ||
+          (n.topicData.context || '').toLowerCase().includes(q) ||
+          (n.topicData.rationale || '').toLowerCase().includes(q)
         );
-        if (n.domG) {
-          if (matches) {
-            n.domG.classList.remove('dimmed');
-            if (!firstMatch) firstMatch = n;
-          } else {
-            n.domG.classList.add('dimmed');
-          }
+        if (matches) {
+          matchedIds.add(n.id);
+          if (!firstMatch) firstMatch = n;
+        }
+        if (n.domG) n.domG.classList.toggle('dimmed', !matches);
+      });
+
+      graphState.links.forEach(l => {
+        if (l.domG) {
+          l.domG.classList.toggle('dimmed', !matchedIds.has(l.from.id) && !matchedIds.has(l.to.id));
         }
       });
+
       if (firstMatch) {
-        selectGraphNode(firstMatch);
+        openInspector(firstMatch.topicData, false);
       }
     }
 
@@ -2100,10 +2235,10 @@
         return;
       }
       tbody.innerHTML = actions.map(act => {
-        const isUnassigned = act.assignee === 'Unassigned' || act.status === 'Unassigned' || act.criticalState === 'UNASSIGNED BLOCKER';
-        const isGate = act.criticalState === 'HARD GATE';
+        const isUnassigned = isUnassignedAction(act);
+        const isGate = act.criticalState === CRITICAL_STATE.HARD_GATE;
         const ownerMarkup = isUnassigned
-          ? `<span class="status-critical">[BLOCKER: UNASSIGNED]</span>`
+          ? '<span class="status-critical">[BLOCKER: UNASSIGNED]</span>'
           : `<span>${escapeHtml(act.assignee)}</span>`;
         const deadlineMarkup = isGate
           ? `<span style="color: var(--viz-amber-text); font-weight: 600;">${escapeHtml(act.deadline)}</span> <span class="status-warning">[HARD GATE]</span>`
@@ -2124,9 +2259,16 @@
       const container = document.getElementById('subview-kanban');
       if (!container) return;
 
+      const tasksByOwner = new Map();
+      actions.forEach(act => {
+        const list = tasksByOwner.get(act.assignee);
+        if (list) list.push(act);
+        else tasksByOwner.set(act.assignee, [act]);
+      });
+
       const assignees = selectedOwner && selectedOwner !== 'all'
         ? [selectedOwner]
-        : [...new Set(actions.map(a => a.assignee))];
+        : Array.from(tasksByOwner.keys());
 
       if (assignees.length === 0) {
         container.innerHTML = '<div class="bento-cell" style="color:var(--text-secondary);">No action items matching filter.</div>';
@@ -2134,68 +2276,77 @@
       }
 
       container.innerHTML = assignees.map(owner => {
-        const tasks = actions.filter(a => a.assignee === owner);
-        const isUnassigned = owner === 'Unassigned';
+        const tasks = tasksByOwner.get(owner) || [];
+        const ownerUnassigned = owner === 'Unassigned';
         return `
           <div class="lane-column">
             <div class="lane-header">
-              <span class="lane-owner" style="color: ${isUnassigned ? 'var(--viz-rose-text)' : 'var(--text-primary)'};">${escapeHtml(owner)}${isUnassigned ? ' [UNASSIGNED]' : ''}</span>
+              <span class="lane-owner" style="color: ${ownerUnassigned ? 'var(--viz-rose-text)' : 'var(--text-primary)'};">${escapeHtml(owner)}${ownerUnassigned ? ' [UNASSIGNED]' : ''}</span>
               <span class="lane-count">${tasks.length}</span>
             </div>
-            ${tasks.map(t => `
+            ${tasks.map(t => {
+              const taskUnassigned = isUnassignedAction(t);
+              return `
               <div class="lane-task-row">
                 <div class="lane-task-desc">${escapeHtml(t.description)}</div>
                 <div class="lane-task-deliverable">${escapeHtml(t.deliverable || '')}</div>
                 <div class="lane-task-meta">
-                  <span style="color: ${isUnassigned ? 'var(--viz-rose-text)' : 'var(--viz-teal-text)'};">${escapeHtml(t.deadline)}</span>
-                  ${(isUnassigned || t.criticalState === 'UNASSIGNED BLOCKER') ? '<span class="status-critical">[UNASSIGNED]</span>' : ''}
-                  ${t.criticalState === 'HARD GATE' ? '<span class="status-warning">[HARD GATE]</span>' : ''}
+                  <span style="color: ${taskUnassigned ? 'var(--viz-rose-text)' : 'var(--viz-teal-text)'};">${escapeHtml(t.deadline)}</span>
+                  ${taskUnassigned ? '<span class="status-critical">[UNASSIGNED]</span>' : ''}
+                  ${t.criticalState === CRITICAL_STATE.HARD_GATE ? '<span class="status-warning">[HARD GATE]</span>' : ''}
                 </div>
               </div>
-            `).join('')}
+            `;
+            }).join('')}
           </div>
         `;
       }).join('');
     }
 
+    function copyToClipboard(text) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        // Ignore rejection in sandboxed file:// contexts without clipboard permission
+        navigator.clipboard.writeText(text).catch(() => {});
+      }
+    }
+
     function exportActionItemsCSV() {
       const actions = MEETING_DATA.actionItems || [];
-      const headers = ["Action Item", "Assigned To", "Deadline", "Acceptance Criteria"];
-      const rows = actions.map(a => [
-        sanitizeCsvCell(a.description || ''),
-        sanitizeCsvCell(a.assignee || ''),
-        sanitizeCsvCell(a.deadline || ''),
-        sanitizeCsvCell(a.deliverable || '')
-      ]);
-      const csvContent = [headers.join(','), ...rows.map(r => r.join(','))].join('
-');
-      navigator.clipboard.writeText(csvContent);
+      const lines = ['Action Item,Assigned To,Deadline,Acceptance Criteria'];
+      actions.forEach(a => {
+        lines.push([
+          sanitizeCsvCell(a.description || ''),
+          sanitizeCsvCell(a.assignee || ''),
+          sanitizeCsvCell(a.deadline || ''),
+          sanitizeCsvCell(a.deliverable || '')
+        ].join(','));
+      });
+      copyToClipboard(lines.join('\n'));
     }
 
     function exportActionItemsMarkdown() {
       const actions = MEETING_DATA.actionItems || [];
-      let md = "| Action Item | Assigned To | Deadline | Acceptance Criteria / Target Deliverable |
-";
-      md += "| :--- | :--- | :--- | :--- |
-";
+      const lines = [
+        '| Action Item | Assigned To | Deadline | Acceptance Criteria / Target Deliverable |',
+        '| :--- | :--- | :--- | :--- |'
+      ];
       actions.forEach(a => {
-        md += `| ${sanitizeMdCell(a.description)} | ${sanitizeMdCell(a.assignee)} | ${sanitizeMdCell(a.deadline)} | ${sanitizeMdCell(a.deliverable || '')} |
-`;
+        lines.push(`| ${sanitizeMdCell(a.description)} | ${sanitizeMdCell(a.assignee)} | ${sanitizeMdCell(a.deadline)} | ${sanitizeMdCell(a.deliverable || '')} |`);
       });
-      navigator.clipboard.writeText(md);
+      copyToClipboard(lines.join('\n'));
     }
 
     function renderTopicAccordions(topics) {
       const container = document.getElementById('topics-accordion-list');
       if (!container) return;
-      const isLight = document.documentElement.getAttribute('data-theme') === 'light';
       container.innerHTML = topics.map((t, idx) => {
         const isOpen = idx === 0;
-        const accentText = resolveTextAccentColor(t.color || PALETTE[(idx + 1) % PALETTE.length], isLight);
+        const accentText = resolveTextAccentColor(t.color || PALETTE[(idx + 1) % PALETTE.length]);
+        const badgeNum = String(idx + 1).padStart(2, '0');
         return `
         <div class="record-item">
           <button type="button" class="record-header" id="topic-btn-${idx}" aria-expanded="${isOpen ? 'true' : 'false'}" aria-controls="topic-body-${idx}" onclick="toggleAccordion(${idx})">
-            <span><span style="font-family: var(--font-mono); color: ${accentText}; margin-right: 0.5rem;">0${idx + 1}</span>${escapeHtml(t.title)}</span>
+            <span><span style="font-family: var(--font-mono); color: ${accentText}; margin-right: 0.5rem;">${badgeNum}</span>${escapeHtml(t.title)}</span>
             <span class="record-toggle-indicator" id="record-ind-${idx}">${isOpen ? '[OPEN]' : '[CLOSED]'}</span>
           </button>
           <div class="record-body ${isOpen ? 'open' : ''}" id="topic-body-${idx}" role="region" aria-labelledby="topic-btn-${idx}">
@@ -2224,7 +2375,7 @@
       if (el) {
         const isOpen = el.classList.toggle('open');
         if (btn) btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
-        if (ind) ind.innerText = isOpen ? '[OPEN]' : '[CLOSED]';
+        if (ind) ind.textContent = isOpen ? '[OPEN]' : '[CLOSED]';
       }
     }
 
@@ -2234,17 +2385,18 @@
       document.documentElement.setAttribute('data-theme', newTheme);
       try {
         localStorage.setItem('dashboard_theme', newTheme);
-      } catch (e) {}
-      renderBenchmarkChart(MEETING_DATA);
-      renderRelationshipNodeMap(MEETING_DATA.topics || [], MEETING_DATA.relationships || []);
-      renderTopicAccordions(MEETING_DATA.topics || []);
+      } catch (e) {
+        // Ignore SecurityError in sandboxed file:// contexts
+      }
     }
 
     (function initTheme() {
       let savedTheme = 'dark';
       try {
-        savedTheme = localStorage.getItem('dashboard_theme') || 'dark';
-      } catch (e) {}
+        savedTheme = localStorage.getItem('dashboard_theme') === 'light' ? 'light' : 'dark';
+      } catch (e) {
+        // Ignore SecurityError in sandboxed file:// contexts
+      }
       document.documentElement.setAttribute('data-theme', savedTheme);
     })();
 

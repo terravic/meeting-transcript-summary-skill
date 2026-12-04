@@ -1,19 +1,71 @@
 #!/usr/bin/env python3
 """Automated smoke, security, and accessibility verification suite."""
 
+from concurrent.futures import ThreadPoolExecutor
+from html.parser import HTMLParser
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(REPO_ROOT, "scripts"))
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import clean_transcript  # noqa: E402
+
+
+class _BodyAttrCollector(HTMLParser):
+    """Extracts body attributes and non-script HTML tags from dumped DOM."""
+
+    def __init__(self):
+        super().__init__()
+        self.body_attrs = {}
+        self.in_script = False
+        self.non_script_tags = set()
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "script":
+            self.in_script = True
+            return
+        if self.in_script:
+            return
+        self.non_script_tags.add(tag)
+        if tag == "body":
+            self.body_attrs = dict(attrs)
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self.in_script = False
+
+
+def _strip_script_blocks(html_text: str) -> str:
+    return re.sub(r"<script\b[^>]*>[\s\S]*?</script>", "", html_text, flags=re.IGNORECASE)
+
+
+def _dump_dom(chrome_bin: str, html_path: Path) -> str:
+    with tempfile.TemporaryDirectory() as profile_dir:
+        return subprocess.check_output(
+            [
+                chrome_bin,
+                "--headless=new",
+                "--disable-gpu",
+                "--no-sandbox",
+                f"--user-data-dir={profile_dir}",
+                "--dump-dom",
+                html_path.as_uri(),
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
 
 
 class TestCleanTranscript(unittest.TestCase):
@@ -36,7 +88,7 @@ class TestCleanTranscript(unittest.TestCase):
         cleaned = clean_transcript.clean_transcript(raw_vtt)
         self.assertNotIn("WEBVTT", cleaned)
         self.assertNotIn("-->", cleaned)
-        self.assertIn("Jane Doe: Welcome everyone.", cleaned)
+        self.assertIn("Jane Doe: Welcome everyone. Today we review Q3 goals.", cleaned)
         self.assertIn("John Smith: Latency dropped to 14ms. Throughput reached 65k QPS.", cleaned)
 
     def test_srt_cleaning(self):
@@ -53,89 +105,149 @@ class TestCleanTranscript(unittest.TestCase):
         self.assertIn("Alice: First point.", cleaned)
         self.assertIn("Bob: Second point.", cleaned)
 
+    def test_utf8_bom_stripping(self):
+        raw_bom_vtt = (
+            "\ufeffWEBVTT\n\n"
+            "1\n"
+            "00:00:01.000 --> 00:00:02.000\n"
+            "Alice: First.\n\n"
+            "2\n"
+            "00:00:03.000 --> 00:00:04.000\n"
+            "Alice: Second.\n"
+        )
+        cleaned = clean_transcript.clean_transcript(raw_bom_vtt)
+        self.assertEqual(cleaned, "Alice: First. Second.")
+
     def test_cli_stdout_output_and_size_guard(self):
-        sample_in = os.path.join(REPO_ROOT, "examples", "sample_meeting_transcript.txt")
-        script_path = os.path.join(REPO_ROOT, "scripts", "clean_transcript.py")
+        sample_in = str(REPO_ROOT / "examples" / "sample_meeting_transcript.txt")
+        script_path = str(REPO_ROOT / "scripts" / "clean_transcript.py")
+        clean_env = {k: v for k, v in os.environ.items() if k != "CLEAN_TRANSCRIPT_MAX_BYTES"}
+
         proc = subprocess.run(
             [sys.executable, script_path, sample_in],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            env=clean_env,
             check=True,
         )
         self.assertIn("Sarah Lin:", proc.stdout)
         self.assertNotIn("[00:00:02]", proc.stdout)
 
-        with tempfile.NamedTemporaryFile("r+", suffix=".txt", delete=True) as tmp:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = Path(tmpdir) / "cleaned.txt"
             subprocess.run(
-                [sys.executable, script_path, sample_in, "--output", tmp.name],
+                [sys.executable, script_path, sample_in, "--output", str(out_path)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                env=clean_env,
                 check=True,
             )
-            self.assertIn("Marcus Vance:", tmp.read())
+            self.assertIn("Marcus Vance:", out_path.read_text(encoding="utf-8"))
 
-        env = dict(os.environ, CLEAN_TRANSCRIPT_MAX_BYTES="128")
+            missing = subprocess.run(
+                [sys.executable, script_path, str(Path(tmpdir) / "nonexistent.txt")],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=clean_env,
+            )
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("Error reading", missing.stderr)
+
+            if hasattr(os, "mkfifo"):
+                fifo_path = Path(tmpdir) / "pipe.vtt"
+                os.mkfifo(fifo_path)
+                fifo_proc = subprocess.run(
+                    [sys.executable, script_path, str(fifo_path)],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    env=clean_env,
+                    timeout=5,
+                )
+                self.assertNotEqual(fifo_proc.returncode, 0)
+                self.assertIn("not a regular file", fifo_proc.stderr)
+
+        env = dict(clean_env, CLEAN_TRANSCRIPT_MAX_BYTES="128")
         rejected = subprocess.run(
             [sys.executable, script_path, sample_in],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             env=env,
         )
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn("exceeds limit", rejected.stderr)
+
+        for bad_limit in ("0", "-1", "10MB", "²", str(sys.maxsize)):
+            with self.subTest(bad_limit=bad_limit):
+                bad_proc = subprocess.run(
+                    [sys.executable, script_path, sample_in],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    env=dict(clean_env, CLEAN_TRANSCRIPT_MAX_BYTES=bad_limit),
+                )
+                self.assertNotEqual(bad_proc.returncode, 0)
+                self.assertIn("CLEAN_TRANSCRIPT_MAX_BYTES", bad_proc.stderr)
+
+
+def _fold_block_lines(lines: list[str]) -> str:
+    paragraphs = []
+    current_paragraph = []
+    for line in lines:
+        if line == "":
+            if current_paragraph:
+                paragraphs.append(" ".join(current_paragraph))
+                current_paragraph = []
+            paragraphs.append("")
+        else:
+            current_paragraph.append(line.strip())
+    if current_paragraph:
+        paragraphs.append(" ".join(current_paragraph))
+    return "\n".join(paragraphs)
+
+
+def _parse_block_scalar(lines: list[str], start_idx: int, indicator: str) -> tuple[str, int]:
+    block_lines = []
+    idx = start_idx
+    while idx < len(lines) and (lines[idx].startswith((" ", "\t")) or not lines[idx].strip()):
+        block_lines.append(lines[idx])
+        idx += 1
+
+    dedented_lines = textwrap.dedent("\n".join(block_lines)).splitlines()
+    joined = _fold_block_lines(dedented_lines) if indicator.startswith(">") else "\n".join(dedented_lines)
+    if indicator.endswith("-"):
+        return joined.rstrip("\n"), idx
+    return (joined.rstrip("\n") + "\n") if joined else "", idx
 
 
 def parse_simple_frontmatter(frontmatter_raw: str) -> dict:
     """Minimal zero-dependency YAML frontmatter parser for scalar string fields."""
     fields = {}
     lines = frontmatter_raw.splitlines()
-    i = 0
-    while i < len(lines):
-        line = lines[i]
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
         if not line.strip() or line.lstrip().startswith("#"):
-            i += 1
+            idx += 1
             continue
-        m = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", line)
-        if not m:
+
+        match = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", line)
+        if not match:
             raise ValueError(f"Invalid top-level YAML frontmatter line: {line!r}")
-        key, raw_val = m.group(1), m.group(2).strip()
+
+        key, raw_val = match.group(1), match.group(2).strip()
         if raw_val in (">-", ">", "|-", "|"):
-            block_lines = []
-            i += 1
-            while i < len(lines) and (lines[i].startswith(" ") or lines[i].startswith("\t") or not lines[i].strip()):
-                block_lines.append(lines[i])
-                i += 1
-            non_empty_indents = [len(bl) - len(bl.lstrip(" ")) for bl in block_lines if bl.strip()]
-            indent = min(non_empty_indents) if non_empty_indents else 0
-            stripped_lines = [bl[indent:] if len(bl) >= indent else "" for bl in block_lines]
-            if raw_val.startswith(">"):
-                paragraphs = []
-                cur = []
-                for sl in stripped_lines:
-                    if sl == "":
-                        if cur:
-                            paragraphs.append(" ".join(cur))
-                            cur = []
-                        paragraphs.append("")
-                    else:
-                        cur.append(sl.strip())
-                if cur:
-                    paragraphs.append(" ".join(cur))
-                joined = "\n".join(paragraphs)
-            else:
-                joined = "\n".join(stripped_lines)
-            if raw_val.endswith("-"):
-                joined = joined.rstrip("\n")
-            elif joined:
-                joined = joined.rstrip("\n") + "\n"
-            fields[key] = joined
+            fields[key], idx = _parse_block_scalar(lines, idx + 1, raw_val)
             continue
-        if (raw_val.startswith('"') and raw_val.endswith('"')) or (
-            raw_val.startswith("'") and raw_val.endswith("'")
-        ):
+
+        if len(raw_val) >= 2 and raw_val[0] == raw_val[-1] and raw_val[0] in ('"', "'"):
             raw_val = raw_val[1:-1]
         fields[key] = raw_val
-        i += 1
+        idx += 1
     return fields
 
 
@@ -149,9 +261,7 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
     ]
 
     def test_skill_frontmatter_and_sections(self):
-        skill_path = os.path.join(REPO_ROOT, "SKILL.md")
-        with open(skill_path, "r", encoding="utf-8") as f:
-            content = f.read()
+        content = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
 
         self.assertLessEqual(len(content), 500_000, "SKILL.md exceeds 500,000-character limit")
         fm_match = re.match(r"^---\n(.*?)\n---\n", content, flags=re.DOTALL)
@@ -190,48 +300,33 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
 
     def test_html_security_and_wcag_contracts(self):
         for rel in self.HTML_FILES:
-            full = os.path.join(REPO_ROOT, rel)
-            self.assertTrue(os.path.isfile(full), f"Missing {rel}")
-            with open(full, "r", encoding="utf-8") as f:
-                html = f.read()
-            self.assertIn("<!DOCTYPE html>", html)
-            self.assertIn('http-equiv="Content-Security-Policy"', html)
-            self.assertIn("connect-src 'none'", html)
-            self.assertIn("font-src 'none'", html)
-            self.assertIn("function escapeHtml(", html)
-            self.assertIn("function sanitizeHexColor(", html)
-            self.assertIn("function sanitizeCsvCell(", html)
-            self.assertNotIn("DM Sans", html)
-            self.assertNotIn("fonts.googleapis.com", html)
-            self.assertNotIn("fonts.gstatic.com", html)
-            self.assertIn('role="tablist"', html)
-            self.assertIn('role="tab"', html)
-            self.assertIn('role="tabpanel"', html)
-            self.assertIn(":focus-visible", html)
-            self.assertIn("<footer", html)
-            self.assertEqual(len(re.findall(r"<h1\b", html)), 1, f"Expected single h1 in {rel}")
+            with self.subTest(file=rel):
+                full = REPO_ROOT / rel
+                self.assertTrue(full.is_file(), f"Missing {rel}")
+                html = full.read_text(encoding="utf-8")
+                self.assertIn("<!DOCTYPE html>", html)
+                self.assertIn('http-equiv="Content-Security-Policy"', html)
+                self.assertIn("connect-src 'none'", html)
+                self.assertIn("font-src 'none'", html)
+                self.assertIn("function escapeHtml(", html)
+                self.assertIn("function sanitizeHexColor(", html)
+                self.assertIn("function sanitizeCsvCell(", html)
+                self.assertNotIn("DM Sans", html)
+                self.assertNotIn("fonts.googleapis.com", html)
+                self.assertNotIn("fonts.gstatic.com", html)
+                self.assertIn('role="tablist"', html)
+                self.assertIn('role="tab"', html)
+                self.assertIn('role="tabpanel"', html)
+                self.assertIn(":focus-visible", html)
+                self.assertIn("<footer", html)
+                self.assertEqual(len(re.findall(r"<h1\b", html)), 1, f"Expected single h1 in {rel}")
 
     def test_headless_browser_dom_and_xss_neutralization(self):
         chrome_bin = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
         if not chrome_bin:
             self.skipTest("Headless Chromium binary not available")
 
-        # 1. Verify all 5 dashboards render cleanly in headless Chromium
-        for rel in self.HTML_FILES:
-            full = os.path.join(REPO_ROOT, rel)
-            dom = subprocess.check_output(
-                [chrome_bin, "--headless=new", "--disable-gpu", "--no-sandbox", "--dump-dom", f"file://{full}"],
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-            self.assertIn('id="display-title"', dom)
-            self.assertIn('id="graph-nodes-layer"', dom)
-
-        # 2. Inject adversarial XSS + CSV formula payload into meeting template and verify escaping
-        tpl_path = os.path.join(REPO_ROOT, "templates", "meeting_dashboard_template.html")
-        with open(tpl_path, "r", encoding="utf-8") as f:
-            tpl_html = f.read()
-
+        tpl_html = (REPO_ROOT / "templates" / "meeting_dashboard_template.html").read_text(encoding="utf-8")
         adversarial_data = {
             "mode": "meeting",
             "meetingTitle": "<img src=x onerror=\"document.body.dataset.pwned='1'\">",
@@ -268,32 +363,53 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
             ],
         }
 
-        injected_html = re.sub(
-            r"const MEETING_DATA = \{[\s\S]*?\n    \};",
-            "const MEETING_DATA = " + json.dumps(adversarial_data) + ";\n"
+        # Escape "<" in inline script JSON so "</script>" inside payloads cannot close the script tag.
+        safe_json = json.dumps(adversarial_data).replace("<", "\\u003c")
+        injected_script = (
+            f"const MEETING_DATA = {safe_json};\n"
             "    window.addEventListener('DOMContentLoaded', () => {\n"
             "      document.body.setAttribute('data-csv-check', sanitizeCsvCell(MEETING_DATA.actionItems[0].description));\n"
-            "    });",
+            "    });"
+        )
+        injected_html, replacements = re.subn(
+            r"const MEETING_DATA = \{[\s\S]*?\n    \};",
+            lambda _: injected_script,
             tpl_html,
             count=1,
         )
+        self.assertEqual(replacements, 1, "Failed to inject MEETING_DATA into meeting template")
 
-        with tempfile.NamedTemporaryFile("w", suffix=".html", delete=False, encoding="utf-8") as tmp_html:
-            tmp_html.write(injected_html)
-            tmp_html_path = tmp_html.name
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adversarial_path = Path(tmpdir) / "adversarial_meeting.html"
+            adversarial_path.write_text(injected_html, encoding="utf-8")
 
-        try:
-            dom = subprocess.check_output(
-                [chrome_bin, "--headless=new", "--disable-gpu", "--no-sandbox", "--dump-dom", f"file://{tmp_html_path}"],
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-            self.assertNotIn("data-pwned=", dom)
-            self.assertNotIn("<iframe src=", dom)
-            self.assertIn("&lt;svg onload=", dom)
-            self.assertIn("data-csv-check=\"'&#39;=CMD|", dom.replace("'", "&#39;"))
-        finally:
-            os.unlink(tmp_html_path)
+            targets = {rel: REPO_ROOT / rel for rel in self.HTML_FILES}
+            targets["__adversarial__"] = adversarial_path
+
+            max_workers = min(len(targets), os.cpu_count() or 4)
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = {key: pool.submit(_dump_dom, chrome_bin, path) for key, path in targets.items()}
+                doms = {key: fut.result() for key, fut in futures.items()}
+
+        # 1. Verify all 5 dashboards execute JS and render live SVG nodes outside <script>
+        for rel in self.HTML_FILES:
+            with self.subTest(rendered_file=rel):
+                rendered_dom = _strip_script_blocks(doms[rel])
+                self.assertIn('id="display-title"', rendered_dom)
+                self.assertIn('id="graph-nodes-layer"', rendered_dom)
+                self.assertIn('class="node-group"', rendered_dom)
+
+        # 2. Verify adversarial XSS + CSV formula payloads are neutralized in rendered DOM
+        adversarial_dom = doms["__adversarial__"]
+        rendered_adversarial = _strip_script_blocks(adversarial_dom)
+        collector = _BodyAttrCollector()
+        collector.feed(adversarial_dom)
+
+        self.assertNotIn("data-pwned", collector.body_attrs)
+        self.assertNotIn("iframe", collector.non_script_tags)
+        self.assertNotIn("javascript:alert(1)", rendered_adversarial)
+        self.assertIn("&lt;svg onload=", rendered_adversarial)
+        self.assertEqual(collector.body_attrs.get("data-csv-check"), "\"'=CMD|' /C calc'!A0\"")
 
 
 if __name__ == "__main__":
