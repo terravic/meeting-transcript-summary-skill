@@ -625,7 +625,7 @@
         <div style="display:flex; gap:0.5rem;">
           <button type="button" class="ctrl-btn" onclick="expandAllSegments(true)">Expand All</button>
           <button type="button" class="ctrl-btn" onclick="expandAllSegments(false)">Collapse All</button>
-          <button type="button" class="ctrl-btn" onclick="exportChronologicalMarkdown()">Copy Markdown</button>
+          <button type="button" class="ctrl-btn" id="btn-export-md" onclick="exportChronologicalMarkdown(this)">Export Markdown</button>
         </div>
       </div>
       <div class="record-surface" id="segments-accordion-list"></div>
@@ -635,6 +635,8 @@
   <footer class="dashboard-footer">Local static evaluation view. Offline execution with zero external network requests.</footer>
 
   <script>
+    // Populate PRESENTATION_DATA with valid JSON; MUST escape "<" as "\u003c" (and U+2028/U+2029)
+    // so untrusted transcript strings containing closing script tags cannot break out of this block.
     const PRESENTATION_DATA = {
       mode: "presentation",
       presentationTitle: "Distributed Vector Search Engine Architecture Keynote",
@@ -760,7 +762,7 @@
     }
 
     function sanitizeCsvCell(val) {
-      let str = String(val == null ? '' : val).replace(/\r?\n/g, ' ');
+      let str = String(val == null ? '' : val).replace(/\r\n|\r|\n/g, ' ');
       if (/^\s*[=+\-@\t\r]/.test(str)) {
         str = "'" + str;
       }
@@ -768,7 +770,11 @@
     }
 
     function sanitizeMdCell(val) {
-      return String(val == null ? '' : val).replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim();
+      return String(val == null ? '' : val)
+        .replace(/\\/g, '\\\\')
+        .replace(/\|/g, '\\|')
+        .replace(/\r\n|\r|\n/g, ' ')
+        .trim();
     }
 
     function resolveDisplayDate(rawDate) {
@@ -1416,7 +1422,8 @@
 
     function openInspector(seg, moveFocus = true) {
       if (!seg) return;
-      document.getElementById('inspector-title').textContent = seg.order ? `#${seg.order} - ${seg.title}` : seg.title;
+      const safeTitle = seg.title || 'Segment Detail';
+      document.getElementById('inspector-title').textContent = seg.order ? `#${seg.order} - ${safeTitle}` : safeTitle;
       document.getElementById('inspector-presenter').textContent = seg.presenter || '';
       document.getElementById('inspector-summary').textContent = seg.summary || '';
       document.getElementById('inspector-visuals').textContent = seg.visualsAndMetrics || '';
@@ -1428,11 +1435,11 @@
       if (moveFocus && closeBtn && graphState.lastFocusedNodeEl) closeBtn.focus();
     }
 
-    function closeInspector() {
+    function closeInspector(restoreFocus = true) {
       const drawer = document.getElementById('inspector-drawer');
       drawer.classList.remove('open');
       drawer.setAttribute('aria-hidden', 'true');
-      if (graphState.lastFocusedNodeEl) {
+      if (restoreFocus && graphState.lastFocusedNodeEl) {
         graphState.lastFocusedNodeEl.focus();
         graphState.lastFocusedNodeEl = null;
       }
@@ -1443,7 +1450,7 @@
     function filterGraphNodes(query) {
       const q = (query || '').toLowerCase().trim();
       if (!q) {
-        closeInspector();
+        closeInspector(false);
         return;
       }
 
@@ -1524,7 +1531,55 @@
       document.querySelectorAll('.record-body').forEach((_, idx) => setSegmentOpen(idx, openState));
     }
 
-    function exportChronologicalMarkdown() {
+    function flashExportStatus(triggerBtn, statusText) {
+      if (!triggerBtn) return;
+      if (!triggerBtn.dataset.origLabel) {
+        triggerBtn.dataset.origLabel = triggerBtn.textContent;
+      }
+      triggerBtn.textContent = statusText;
+      triggerBtn.setAttribute('data-export-status', statusText);
+      clearTimeout(triggerBtn._statusTimer);
+      triggerBtn._statusTimer = setTimeout(() => {
+        triggerBtn.textContent = triggerBtn.dataset.origLabel;
+      }, 2000);
+    }
+
+    function exportTextArtifact(text, filename, mimeType, triggerBtn) {
+      let downloaded = false;
+      try {
+        const blob = new Blob([text], { type: mimeType });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        downloaded = true;
+      } catch (e) {
+        downloaded = false;
+      }
+
+      if (downloaded) {
+        flashExportStatus(triggerBtn, 'Downloaded');
+      }
+
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(
+          () => flashExportStatus(triggerBtn, downloaded ? 'Downloaded & Copied' : 'Copied'),
+          () => {
+            if (!downloaded) flashExportStatus(triggerBtn, 'Export Failed');
+          }
+        );
+        return;
+      }
+      if (!downloaded) {
+        flashExportStatus(triggerBtn, 'Export Failed');
+      }
+    }
+
+    function exportChronologicalMarkdown(triggerBtn) {
       const d = PRESENTATION_DATA;
       const lines = [
         `# Presentation Summary: ${sanitizeMdCell(d.presentationTitle)}`,
@@ -1545,10 +1600,12 @@
         if (s.takeaway) lines.push(`- **Stated Key Takeaway:** ${sanitizeMdCell(s.takeaway)}`);
         lines.push('');
       });
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        // Ignore rejection in sandboxed file:// contexts without clipboard permission
-        navigator.clipboard.writeText(lines.join('\n')).catch(() => {});
-      }
+      exportTextArtifact(
+        lines.join('\n'),
+        'presentation-summary.md',
+        'text/markdown;charset=utf-8',
+        triggerBtn || document.getElementById('btn-export-md')
+      );
     }
 
     function toggleTheme() {

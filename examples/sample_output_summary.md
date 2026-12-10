@@ -9,17 +9,17 @@
 
 - **Meeting Objective:** Finalize architecture, cost, security gates, and timeline for cloud pub/sub migration.
 - **Key Decisions Made:**
-  - Migrate 18-node self-hosted cluster to managed cloud pub/sub.
-  - Standardize on Protobuf v3 with schema registry backward-compatibility checks.
-  - Enforce CMEK, VPC perimeters, and workload identity federation via Terraform.
+  - Migrate 18-node cluster to managed cloud pub/sub.
+  - Adopt Protobuf v3 with backward-compatible schema registry checks.
+  - Automate CMEK, VPC perimeters, and workload identity via Terraform.
   - Schedule: Sept 5 dual-publish, Sept 12 InfoSec audit, Oct 3, 2026 cutover.
 - **Strategic Outcomes & Impact:**
-  - Cuts net cost 28% ($22,700 to $11,800/mo) and saves 22 hrs/mo ops.
-  - Cuts >4-min rebalance lag to 14ms avg / 26ms p99 at 65,000 QPS.
-  - Stops silent schema drift; shrinks payloads 42% vs. JSON.
+  - Cuts cost 28% ($22,700 to $11,800/mo); saves 22 hrs/mo ops.
+  - Replaces >4-min lag with 14ms avg / 26ms p99 at 65,000 QPS.
+  - Eliminates schema drift; shrinks payloads 42% vs. JSON.
 - **Critical Risks & Blockers:**
-  - Sept 12 InfoSec VPC perimeter audit is a hard staging gate.
-  - Legacy Python pull-client memory benchmark is unassigned.
+  - Sept 12 InfoSec VPC audit gates staging sign-off.
+  - Python pull-client memory benchmark unassigned.
 
 ---
 
