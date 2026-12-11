@@ -488,6 +488,7 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
 
         self.assertIn("## 1. Executive Summary", content)
         self.assertIn("## 2. Detailed Discussion Record and Action Items", content)
+        self.assertIn("Accolades for [Name]", content)
         self.assertIn("## Chronological Presentation Summary", content)
 
     def test_frontmatter_parser_folded_and_limit_guard(self):
@@ -534,10 +535,21 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
             "dashboard.html and examples/sample_meeting_dashboard.html must stay synchronized",
         )
 
-        # Verify Executive Summary word budget (<= 120 words) in sample_output_summary.md.
+        # Verify Executive Summary word budget (<= 120 words) and default omission of Accolades.
         summary_md = (REPO_ROOT / "examples" / "sample_output_summary.md").read_text(encoding="utf-8")
         exec_summary = summary_md.split("## 1. Executive Summary")[1].split("---")[0]
         self.assertLessEqual(len(re.findall(r"\S+", exec_summary)), 120)
+        self.assertIsNone(re.search(r"^##\s+.*Accolades", summary_md, flags=re.MULTILINE))
+
+        # Verify sample dashboard accolades match examples/sample_meeting_transcript.txt verbatim.
+        dashboard_html = (REPO_ROOT / "dashboard.html").read_text(encoding="utf-8")
+        acc_match = re.search(r"accolades:\s*\{[\s\S]*?\n      \}", dashboard_html)
+        self.assertIsNotNone(acc_match, "dashboard.html must populate sample accolades")
+        sample_quotes = re.findall(r'quote:\s*"([^"]+)"', acc_match.group(0))
+        self.assertEqual(len(sample_quotes), 2)
+        sample_transcript = (REPO_ROOT / "examples" / "sample_meeting_transcript.txt").read_text(encoding="utf-8")
+        for quote in sample_quotes:
+            self.assertIn(quote, sample_transcript)
 
     def test_headless_browser_dom_and_xss_neutralization(self):
         chrome_bin = _find_chrome_bin()
@@ -615,6 +627,27 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
             "      filterGraphNodes('Topic');\n"
             "      filterGraphNodes('');\n"
             "      document.body.setAttribute('data-active-after-clear', document.activeElement ? document.activeElement.id : '');\n"
+            "    });\n"
+            "    window.addEventListener('load', () => {\n"
+            "      const accBtn = document.getElementById('tab-btn-accolades');\n"
+            "      document.body.setAttribute('data-acc-hidden-default', String(accBtn.hidden));\n"
+            "      const discBtn = document.getElementById('tab-btn-discussion');\n"
+            "      discBtn.focus();\n"
+            "      discBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));\n"
+            "      document.body.setAttribute('data-tab-after-arrow', document.activeElement ? document.activeElement.id : '');\n"
+            "      renderAccolades({ targetName: 'Billy', quotes: [] });\n"
+            "      document.body.setAttribute('data-acc-empty-hidden', String(accBtn.hidden));\n"
+            "      document.body.setAttribute('data-acc-empty-text', document.getElementById('accolades-list').textContent.trim());\n"
+            "      renderAccolades({\n"
+            "        targetName: '<img src=x onerror=\"document.body.dataset.pwned=\\'a1\\'\">',\n"
+            "        quotes: [\n"
+            "          { speaker: '<script>document.body.dataset.pwned=\"a2\"\\u003c/script>', quote: '<svg onload=\"document.body.dataset.pwned=\\'a3\\'\"> Great job!' },\n"
+            "          { speaker: null, quote: 'Unattributed verbatim shout-out.' }\n"
+            "        ]\n"
+            "      });\n"
+            "      document.body.setAttribute('data-acc-populated-hidden', String(accBtn.hidden));\n"
+            "      document.body.setAttribute('data-acc-count', document.getElementById('accolades-count-text').textContent);\n"
+            "      document.body.setAttribute('data-acc-figcaptions', String(document.querySelectorAll('#accolades-list figcaption').length));\n"
             "    });"
         )
         injected_meeting, m_repl = re.subn(
@@ -693,6 +726,13 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
             "      inspectFromMatrix('Sarah Lin');\n"
             "      document.body.setAttribute('data-sarah-select', document.getElementById('action-owner-select').value);\n"
             "      document.body.setAttribute('data-sarah-count', document.getElementById('action-count-text').textContent);\n"
+            "      const accBtn = document.getElementById('tab-btn-accolades');\n"
+            "      switchMainTab('accolades', accBtn);\n"
+            "      document.body.setAttribute('data-sample-acc-hidden', String(accBtn.hidden));\n"
+            "      document.body.setAttribute('data-sample-acc-active', String(document.getElementById('tab-accolades').classList.contains('active')));\n"
+            "      document.body.setAttribute('data-sample-acc-heading', document.getElementById('accolades-heading').textContent);\n"
+            "      document.body.setAttribute('data-sample-acc-count', document.getElementById('accolades-count-text').textContent);\n"
+            "      document.body.setAttribute('data-sample-acc-text', document.getElementById('accolades-list').textContent);\n"
             "    });\n"
             "  </script>"
         )
@@ -741,6 +781,14 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
         self.assertIn("Downloaded", m_collector.body_attrs.get("data-csv-export-status", ""))
         self.assertIn("Downloaded", m_collector.body_attrs.get("data-md-export-status", ""))
         self.assertEqual(m_collector.body_attrs.get("data-active-after-clear"), "graph-search-input")
+        self.assertEqual(m_collector.body_attrs.get("data-acc-hidden-default"), "true")
+        self.assertEqual(m_collector.body_attrs.get("data-tab-after-arrow"), "tab-btn-overview")
+        self.assertEqual(m_collector.body_attrs.get("data-acc-empty-hidden"), "false")
+        self.assertEqual(m_collector.body_attrs.get("data-acc-empty-text"), "There are no accolades for Billy.")
+        self.assertEqual(m_collector.body_attrs.get("data-acc-populated-hidden"), "false")
+        self.assertEqual(m_collector.body_attrs.get("data-acc-count"), "2 quotes")
+        self.assertEqual(m_collector.body_attrs.get("data-acc-figcaptions"), "1")
+        self.assertIn("Unattributed verbatim shout-out.", rendered_meeting)
 
         # 3. Verify Presentation Mode XSS, localStorage resilience, omitted title fallback, and file:// export
         pres_dom = doms["__adversarial_pres__"]
@@ -763,6 +811,13 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
         self.assertIn("6 / 6", s_collector.body_attrs.get("data-elena-count", ""))
         self.assertEqual(s_collector.body_attrs.get("data-sarah-select"), "Sarah Lin")
         self.assertIn("1 / 6", s_collector.body_attrs.get("data-sarah-count", ""))
+        self.assertEqual(s_collector.body_attrs.get("data-sample-acc-hidden"), "false")
+        self.assertEqual(s_collector.body_attrs.get("data-sample-acc-active"), "true")
+        self.assertEqual(s_collector.body_attrs.get("data-sample-acc-heading"), "Accolades for Marcus Vance")
+        self.assertEqual(s_collector.body_attrs.get("data-sample-acc-count"), "2 quotes")
+        sample_acc_text = s_collector.body_attrs.get("data-sample-acc-text", "")
+        self.assertIn("Marcus, great work pulling together those pilot benchmarks and the cost comparison so thoroughly.", sample_acc_text)
+        self.assertIn("Huge kudos to Marcus for putting in the extra effort to benchmark all three microservice languages before recommending a switch.", sample_acc_text)
 
 
 if __name__ == "__main__":

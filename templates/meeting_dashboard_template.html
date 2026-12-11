@@ -749,6 +749,51 @@
       line-height: 1.55;
     }
 
+    .accolades-heading {
+      font-size: 0.875rem;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .accolades-note {
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      color: var(--text-secondary);
+    }
+
+    .accolade-item {
+      padding: 1rem 1.25rem;
+      border-bottom: 1px solid var(--border-color);
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+    }
+
+    .accolade-item:last-child {
+      border-bottom: none;
+    }
+
+    .accolade-quote {
+      font-size: 0.9rem;
+      color: var(--text-primary);
+      line-height: 1.55;
+      border-left: 3px solid var(--viz-emerald);
+      padding-left: 0.875rem;
+    }
+
+    .accolade-speaker {
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      color: var(--text-secondary);
+      padding-left: 1.0625rem;
+    }
+
+    .accolade-empty {
+      padding: 1.5rem 1.25rem;
+      font-size: 0.875rem;
+      color: var(--text-secondary);
+    }
+
     .sr-only {
       position: absolute;
       width: 1px;
@@ -811,6 +856,7 @@
           <button type="button" class="tab-btn" id="tab-btn-graph" role="tab" aria-selected="false" aria-controls="tab-graph" tabindex="-1" onclick="switchMainTab('graph', this)">Interactive Relationship Node Map</button>
           <button type="button" class="tab-btn" id="tab-btn-actions" role="tab" aria-selected="false" aria-controls="tab-actions" tabindex="-1" onclick="switchMainTab('actions', this)">Action Items</button>
           <button type="button" class="tab-btn" id="tab-btn-discussion" role="tab" aria-selected="false" aria-controls="tab-discussion" tabindex="-1" onclick="switchMainTab('discussion', this)">Discussion Record</button>
+          <button type="button" class="tab-btn" id="tab-btn-accolades" role="tab" aria-selected="false" aria-controls="tab-accolades" tabindex="-1" hidden onclick="switchMainTab('accolades', this)">Accolades</button>
         </div>
       </nav>
     </div>
@@ -947,6 +993,16 @@
       <h2 class="sr-only">Discussion Record</h2>
       <div class="record-surface" id="topics-accordion-list"></div>
     </section>
+
+    <section id="tab-accolades" class="tab-content" role="tabpanel" aria-labelledby="tab-btn-accolades" hidden>
+      <h2 class="sr-only">Accolades</h2>
+      <div class="controls-bar">
+        <span class="accolades-heading" id="accolades-heading">Accolades</span>
+        <span class="accolades-note">Verbatim transcript quotes</span>
+        <span id="accolades-count-text" class="count-readout"></span>
+      </div>
+      <div class="record-surface" id="accolades-list"></div>
+    </section>
   </main>
 
   <footer class="dashboard-footer">Local static evaluation view. Offline execution with zero external network requests.</footer>
@@ -973,7 +1029,8 @@
       },
       topics: [],
       relationships: [],
-      actionItems: []
+      actionItems: [],
+      accolades: null
     };
 
     const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -1071,7 +1128,7 @@
       if (!tablist || tablist.dataset.keyBound === 'true') return;
       tablist.dataset.keyBound = 'true';
       tablist.addEventListener('keydown', (e) => {
-        const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
+        const tabs = Array.from(tablist.querySelectorAll('[role="tab"]:not([hidden])'));
         const idx = tabs.indexOf(document.activeElement);
         if (idx === -1) return;
 
@@ -1121,6 +1178,7 @@
       populateOwnerDropdown(actions);
       applyActionFilters();
       renderTopicAccordions(topics);
+      renderAccolades(data.accolades);
     }
 
     function switchMainTab(tabKey, btn) {
@@ -2058,6 +2116,46 @@
         if (btn) btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
         if (ind) ind.textContent = isOpen ? '[OPEN]' : '[CLOSED]';
       }
+    }
+
+    function renderAccolades(accolades) {
+      const tabBtn = document.getElementById('tab-btn-accolades');
+      const tabPanel = document.getElementById('tab-accolades');
+      const heading = document.getElementById('accolades-heading');
+      const countEl = document.getElementById('accolades-count-text');
+      const listEl = document.getElementById('accolades-list');
+      if (!tabBtn || !tabPanel || !listEl) return;
+
+      const targetName = accolades ? String(accolades.targetName || '').trim() : '';
+      if (!targetName) {
+        tabBtn.hidden = true;
+        tabPanel.hidden = true;
+        return;
+      }
+
+      const quotes = Array.isArray(accolades.quotes) ? accolades.quotes : [];
+      tabBtn.hidden = false;
+      tabPanel.hidden = false;
+      if (heading) heading.textContent = `Accolades for ${targetName}`;
+      if (countEl) countEl.textContent = `${quotes.length} ${quotes.length === 1 ? 'quote' : 'quotes'}`;
+
+      if (quotes.length === 0) {
+        listEl.innerHTML = `<p class="accolade-empty">There are no accolades for ${escapeHtml(targetName)}.</p>`;
+        return;
+      }
+
+      listEl.innerHTML = quotes.map(item => {
+        const speaker = String(item.speaker || '').trim();
+        const speakerMarkup = speaker
+          ? `<figcaption class="accolade-speaker">-- ${escapeHtml(speaker)}</figcaption>`
+          : '';
+        return `
+          <figure class="accolade-item">
+            <blockquote class="accolade-quote">&quot;${escapeHtml(item.quote || '')}&quot;</blockquote>
+            ${speakerMarkup}
+          </figure>
+        `;
+      }).join('');
     }
 
     function toggleTheme() {

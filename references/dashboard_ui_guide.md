@@ -11,7 +11,7 @@ Dashboards are self-contained HTML5 documents using standard CSS and vanilla Jav
 ### Key Runtime Characteristics
 - **Output File Standard:** By default, no dashboard is built (`dashboard = no dashboard`). Only when the user explicitly requests a dashboard in the prompt (for example, `"yes dashboard"`, `"build dashboard"`, `"create dashboard"`, or `"with dashboard"`), write the standalone HTML document to `dashboard.html`.
 - **Mode-Tailored Templates:**
-  - **Meeting Mode Dashboard:** Uses [templates/meeting_dashboard_template.html](../templates/meeting_dashboard_template.html) to present collaborative meeting records (`Executive Brief`, `Interactive Relationship Node Map`, `Action Items` Monospace Table / Flat Owner Lanes, and `Discussion Record`).
+  - **Meeting Mode Dashboard:** Uses [templates/meeting_dashboard_template.html](../templates/meeting_dashboard_template.html) to present collaborative meeting records (`Executive Brief`, `Interactive Relationship Node Map`, `Action Items` Monospace Table / Flat Owner Lanes, `Discussion Record`, and a conditional `Accolades` tab displayed only when accolades are requested).
   - **Presentation Mode Dashboard:** Uses [templates/presentation_dashboard_template.html](../templates/presentation_dashboard_template.html) to focus directly on the **Interactive Relationship Node Map** (active on load) and the sequential **Chronological Walkthrough**, omitting meeting-specific Executive Brief metrics and Action Items.
 - **Visual Design Alignment ([DESIGN.md](../DESIGN.md)):**
   - **Typography:** Uses `system-ui, sans-serif` for UI text, SVG node labels, and headers paired with `ui-monospace, monospace` for tabular data, dates, and numeric readouts.
@@ -19,13 +19,13 @@ Dashboards are self-contained HTML5 documents using standard CSS and vanilla Jav
   - **Flat Bento Grids:** Uses single-layer bento grids separated by `1px solid` hairline dividers without nested cards.
   - **Critical-Only Bracketed Status Indicators:** Displays explicit bracketed text badges strictly for critical blockers or gates (for example, `[BLOCKER: UNASSIGNED]` or `[HARD GATE]`) paired with `>= 4.5:1` theme-calibrated foreground tokens so state is unambiguous without color perception.
   - **Security & Accessibility Baselines:** Enforces a restrictive `<meta http-equiv="Content-Security-Policy">` (`connect-src 'none'; font-src 'none'`), requires escaping `<` as `\u003c` (and `U+2028`/`U+2029`) when populating inline `<script>` JSON (`MEETING_DATA` / `PRESENTATION_DATA`), escapes dynamic transcript strings via `escapeHtml()`, neutralizes CSV formula prefixes and Markdown `\`/`|` characters in offline-downloadable exports, and provides full keyboard/WAI-ARIA (`tablist`, `tab`, `tabpanel`, focusable SVG nodes, `Escape` inspector dismissal) support.
-- **Concise, Fact-First Data Copy:** All string fields populated into `MEETING_DATA` and `PRESENTATION_DATA` (`objective`, `decisions`, `impacts`, `risks`, `context`, `explanation`, `rationale`, `conclusion`, `summary`, `visualsAndMetrics`, `takeaway`) must use the same direct, zero-"he said / she said" style required for Markdown output -- never verbose prose or speaker-turn narration.
+- **Concise, Fact-First Data Copy:** All string fields populated into `MEETING_DATA` and `PRESENTATION_DATA` (`objective`, `decisions`, `impacts`, `risks`, `context`, `explanation`, `rationale`, `conclusion`, `summary`, `visualsAndMetrics`, `takeaway`) must use the same direct, zero-"he said / she said" style required for Markdown output -- never verbose prose or speaker-turn narration. **Exception:** `MEETING_DATA.accolades.quotes[].quote` must contain exact, unmodified verbatim text copied directly from the transcript.
 
 ---
 
 ## 2A. Meeting Mode Dashboard Components
 
-When running in **Meeting Mode**, the dashboard ([templates/meeting_dashboard_template.html](../templates/meeting_dashboard_template.html)) comprises four primary interface modules:
+When running in **Meeting Mode**, the dashboard ([templates/meeting_dashboard_template.html](../templates/meeting_dashboard_template.html)) comprises four core interface modules plus one conditional module:
 
 ### 2A.1 Executive Brief (Flat Bento Grid and Data Visualizations)
 - **KPI Strip:** Flat 4-column bento grid displaying monospaced counts for approved decisions, architecture domains, tracked deliverables, and target cutover date.
@@ -47,6 +47,10 @@ When running in **Meeting Mode**, the dashboard ([templates/meeting_dashboard_te
 
 ### 2A.4 Discussion Record
 - Flat collapsible topic rows (`aria-expanded` / `aria-controls`) separated by `1px solid` horizontal dividers.
+
+### 2A.5 Accolades (Conditional Tab)
+- **Data Contract (`MEETING_DATA.accolades`):** Defaults to `null` when accolades are not requested, keeping `#tab-btn-accolades` and `#tab-accolades` hidden (and skipped by keyboard tablist navigation). When accolades are explicitly requested in the prompt, populate `{ targetName: "<Name>", quotes: [{ speaker: "<Speaker or null>", quote: "<exact verbatim quote>" }] }`.
+- **Rendering:** Flat header toolbar showing `Accolades for <targetName>`, a monospace `Verbatim transcript quotes` label, and the quote count readout, paired with a flat `.record-surface` hairline-divided list of `<figure>` entries (`<blockquote>` wrapped in straight double quotes and an optional monospace `-- <speaker>` `<figcaption>` omitted when `speaker` is empty/null). When `quotes` is empty, renders `There are no accolades for <targetName>.`. All dynamic fields pass through `escapeHtml()`.
 
 ---
 
