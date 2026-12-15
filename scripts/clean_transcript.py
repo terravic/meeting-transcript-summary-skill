@@ -13,38 +13,37 @@ import os
 import re
 import stat
 import sys
-from typing import Iterable, Iterator, List, NoReturn, Optional
+from typing import BinaryIO, Iterable, Iterator, List, NoReturn, Optional
 
 DEFAULT_MAX_INPUT_BYTES = 50 * 1024 * 1024
 MAX_ALLOWED_INPUT_BYTES = 1024 * 1024 * 1024
 _READ_CHUNK_BYTES = 65536
 
+_VTT_SRT_TIME = r"(?:\d{1,2}:)?\d{1,2}:\d{2}[\.,]\d{3}"
+_SEG_TIME = r"\d{1,2}:\d{1,2}:\d{1,2}(?:\.\d+)?"
+_CLOCK_TIME = r"\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?"
+
 # Standard/caption cue ranges: "00:00:01.000 --> 00:00:04.000" or "00:00:01,000 --> 00:00:04,000"
-_VTT_SRT_TIMESTAMP_RE = re.compile(
-    r"^(\d{1,2}:)?\d{1,2}:\d{2}[\.,]\d{3}\s*-+>\s*(\d{1,2}:)?\d{1,2}:\d{2}[\.,]\d{3}"
-)
+_VTT_SRT_TIMESTAMP_RE = re.compile(rf"^{_VTT_SRT_TIME}\s*-+>\s*{_VTT_SRT_TIME}")
 # Segmented cue ranges: "0:0:1.0 -> 0:0:4.0"
-_SEGMENTED_TIMESTAMP_RE = re.compile(
-    r"^\d{1,2}:\d{1,2}:\d{1,2}(\.\d+)?\s*->\s*\d{1,2}:\d{1,2}:\d{1,2}(\.\d+)?"
-)
+_SEGMENTED_TIMESTAMP_RE = re.compile(rf"^{_SEG_TIME}\s*->\s*{_SEG_TIME}")
 # Standalone clock timestamps on their own line: "10:02 AM", "10:02:15 PM", "00:05"
-_STANDALONE_CLOCK_RE = re.compile(
-    r"^\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?$",
-    re.IGNORECASE,
-)
+_STANDALONE_CLOCK_RE = re.compile(rf"^{_CLOCK_TIME}$", re.IGNORECASE)
 # Inline bracketed timestamps: "[00:01:23]", "(01:23)", "(9:02 AM)", "[10:02 AM]"
 _INLINE_TIMESTAMP_RE = re.compile(
-    r"\[\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?\]|\(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?\)",
+    rf"\[{_CLOCK_TIME}\]|\({_CLOCK_TIME}\)",
     re.IGNORECASE,
 )
 # Inline diarized speaker + timestamp: "Jane Doe 00:00" or "Jane Doe 00:00: dialogue"
+# Group 1 is bounded to 60 chars and excludes punctuation disallowed in speaker names to avoid O(L^2) backtracking.
 _SPEAKER_INLINE_TIME_RE = re.compile(
-    r"^(.+?)\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?(?::\s+(.*))?$",
+    rf"^([^:,;?!\s](?:[^:,;?!]{{0,58}}[^:,;?!\s])?)\s+{_CLOCK_TIME}(?::\s+(.*))?$",
     re.IGNORECASE,
 )
 _VTT_HEADER_RE = re.compile(r"^WEBVTT(?:\s|$)")
 _VTT_BLOCK_SKIP_RE = re.compile(r"^(?:NOTE|STYLE|REGION)(?:\s|$)")
-_VTT_VOICE_TAG_RE = re.compile(r"^<v(?:\.[^>\s]+)*\s+([^>]+)>(.*)$")
+# Exclude "." from class tokens so repeated "\.[^>.\s]+" segments cannot overlap and backtrack exponentially.
+_VTT_VOICE_TAG_RE = re.compile(r"^<v(?:\.[^>.\s]+)*\s+([^>]+)>(.*)$")
 # Require whitespace or end-of-line after ":" so inline times ("10:02") and URLs never split.
 _SPEAKER_LINE_RE = re.compile(r"^([^\W\d_][\w\s\.\-'()]{0,60}?):(?:\s+(.*)|$)", re.UNICODE)
 
@@ -53,8 +52,20 @@ _NAME_PARTICLES = frozenset({
 })
 
 
+def _is_ascii_digits(text: str) -> bool:
+    return text.isascii() and text.isdigit()
+
+
 def _is_cue_timestamp(line: str) -> bool:
-    return bool(_VTT_SRT_TIMESTAMP_RE.match(line) or _SEGMENTED_TIMESTAMP_RE.match(line))
+    return bool(
+        line
+        and "0" <= line[0] <= "9"
+        and (_VTT_SRT_TIMESTAMP_RE.match(line) or _SEGMENTED_TIMESTAMP_RE.match(line))
+    )
+
+
+def _is_cue_index(line: str, next_line: str) -> bool:
+    return _is_ascii_digits(line) and _is_cue_timestamp(next_line)
 
 
 def _is_speaker_name_candidate(text: str) -> bool:
@@ -67,9 +78,7 @@ def _is_speaker_name_candidate(text: str) -> bool:
     if len(tokens) == 1 and tokens[0].endswith("."):
         return False
     for tok in tokens:
-        if (tok.startswith("(") and tok.endswith(")") and len(tok) > 2) or (
-            tok.isascii() and tok.isdigit()
-        ):
+        if (tok.startswith("(") and tok.endswith(")") and len(tok) > 2) or _is_ascii_digits(tok):
             continue
         if tok.lower() in _NAME_PARTICLES:
             continue
@@ -78,8 +87,37 @@ def _is_speaker_name_candidate(text: str) -> bool:
     return True
 
 
+def _strip_vtt_voice_tag(line: str, in_vtt: bool) -> str:
+    if line.startswith("<v"):
+        v_match = _VTT_VOICE_TAG_RE.match(line)
+        if v_match:
+            speaker = v_match.group(1).strip()
+            rest = v_match.group(2).replace("</v>", "").strip()
+            return f"{speaker}: {rest}" if rest else f"{speaker}:"
+    if in_vtt and "</v>" in line:
+        return line.replace("</v>", "").strip()
+    return line
+
+
+def _normalize_inline_speaker_time(line: str, next_line: str) -> Optional[str]:
+    if ":" not in line:
+        return None
+    inline_time_match = _SPEAKER_INLINE_TIME_RE.match(line)
+    if not inline_time_match:
+        return None
+    candidate = inline_time_match.group(1).strip()
+    if not _is_speaker_name_candidate(candidate):
+        return None
+    inline_dialogue = inline_time_match.group(2)
+    if inline_dialogue is not None:
+        return f"{candidate}: {inline_dialogue.strip()}"
+    if next_line and not _is_cue_timestamp(next_line):
+        return f"{candidate}:"
+    return None
+
+
 def _iter_clean_vtt_srt_lines(content: str) -> Iterator[str]:
-    lines = content.lstrip("\ufeff").splitlines()
+    lines = [line.strip() for line in content.lstrip("\ufeff").splitlines()]
     n = len(lines)
     in_vtt = False
     in_vtt_header = False
@@ -88,16 +126,16 @@ def _iter_clean_vtt_srt_lines(content: str) -> Iterator[str]:
     after_segmented_ts = False
 
     idx = 0
-    while idx < n and not lines[idx].strip():
+    while idx < n and not lines[idx]:
         idx += 1
-    if idx < n and _VTT_HEADER_RE.match(lines[idx].strip()):
+    if idx < n and _VTT_HEADER_RE.match(lines[idx]):
         in_vtt = True
         in_vtt_header = True
         prev_blank = False
         idx += 1
 
     while idx < n:
-        stripped = lines[idx].strip()
+        stripped = lines[idx]
         if not stripped:
             in_vtt_header = False
             in_vtt_skip_block = False
@@ -106,20 +144,18 @@ def _iter_clean_vtt_srt_lines(content: str) -> Iterator[str]:
             idx += 1
             continue
 
-        next_stripped = lines[idx + 1].strip() if idx + 1 < n else ""
+        if in_vtt_skip_block:
+            idx += 1
+            continue
+
+        next_stripped = lines[idx + 1] if idx + 1 < n else ""
 
         if in_vtt_header:
-            if _is_cue_timestamp(stripped) or (
-                stripped.isascii() and stripped.isdigit() and _is_cue_timestamp(next_stripped)
-            ):
+            if _is_cue_timestamp(stripped) or _is_cue_index(stripped, next_stripped):
                 in_vtt_header = False
             else:
                 idx += 1
                 continue
-
-        if in_vtt_skip_block:
-            idx += 1
-            continue
 
         if in_vtt and prev_blank and _VTT_BLOCK_SKIP_RE.match(stripped):
             in_vtt_skip_block = True
@@ -129,33 +165,29 @@ def _iter_clean_vtt_srt_lines(content: str) -> Iterator[str]:
 
         prev_blank = False
 
-        # Drop numeric cue indices only when immediately followed by a cue timestamp.
-        if stripped.isascii() and stripped.isdigit() and _is_cue_timestamp(next_stripped):
-            idx += 1
-            continue
-
-        if _VTT_SRT_TIMESTAMP_RE.match(stripped):
-            after_segmented_ts = False
-            idx += 1
-            continue
-
-        if _SEGMENTED_TIMESTAMP_RE.match(stripped):
-            after_segmented_ts = True
-            idx += 1
-            continue
-
-        v_match = _VTT_VOICE_TAG_RE.match(stripped)
-        if v_match:
-            speaker = v_match.group(1).strip()
-            rest = v_match.group(2).replace("</v>", "").strip()
-            stripped = f"{speaker}: {rest}" if rest else f"{speaker}:"
-        elif in_vtt and "</v>" in stripped:
-            stripped = stripped.replace("</v>", "").strip()
-            if not stripped:
+        if "0" <= stripped[0] <= "9":
+            # Drop numeric cue indices only when immediately followed by a cue timestamp.
+            if _is_cue_index(stripped, next_stripped):
+                idx += 1
+                continue
+            if _VTT_SRT_TIMESTAMP_RE.match(stripped):
+                after_segmented_ts = False
+                idx += 1
+                continue
+            if _SEGMENTED_TIMESTAMP_RE.match(stripped):
+                after_segmented_ts = True
                 idx += 1
                 continue
 
-        cleaned_line = _INLINE_TIMESTAMP_RE.sub("", stripped).strip()
+        stripped = _strip_vtt_voice_tag(stripped, in_vtt)
+        if not stripped:
+            idx += 1
+            continue
+
+        if "[" in stripped or "(" in stripped:
+            cleaned_line = _INLINE_TIMESTAMP_RE.sub("", stripped).strip()
+        else:
+            cleaned_line = stripped
         if not cleaned_line:
             after_segmented_ts = False
             idx += 1
@@ -174,25 +206,22 @@ def _iter_clean_vtt_srt_lines(content: str) -> Iterator[str]:
                 continue
 
         # Format 1.1: bare speaker line followed by standalone clock timestamp ("10:02 AM").
-        if _STANDALONE_CLOCK_RE.match(next_stripped) and _is_speaker_name_candidate(cleaned_line):
+        if (
+            next_stripped
+            and "0" <= next_stripped[0] <= "9"
+            and _STANDALONE_CLOCK_RE.match(next_stripped)
+            and _is_speaker_name_candidate(cleaned_line)
+        ):
             yield f"{cleaned_line}:"
             idx += 2
             continue
 
         # Format 1.5: speaker name with inline timestamp ("Jane Doe 00:00" or "Jane Doe 00:00: text").
-        inline_time_match = _SPEAKER_INLINE_TIME_RE.match(cleaned_line)
-        if inline_time_match:
-            candidate = inline_time_match.group(1).strip()
-            inline_dialogue = inline_time_match.group(2)
-            if _is_speaker_name_candidate(candidate):
-                if inline_dialogue is not None:
-                    yield f"{candidate}: {inline_dialogue.strip()}"
-                    idx += 1
-                    continue
-                if next_stripped and not _is_cue_timestamp(next_stripped):
-                    yield f"{candidate}:"
-                    idx += 1
-                    continue
+        normalized_inline = _normalize_inline_speaker_time(cleaned_line, next_stripped)
+        if normalized_inline is not None:
+            yield normalized_inline
+            idx += 1
+            continue
 
         yield cleaned_line
         idx += 1
@@ -218,7 +247,7 @@ def _consolidate_speaker_lines(lines: Iterable[str]) -> str:
         if not line:
             continue
 
-        match = _SPEAKER_LINE_RE.match(line)
+        match = _SPEAKER_LINE_RE.match(line) if line.find(":", 1, 62) != -1 else None
         if not match:
             current_text.append(line)
             continue
@@ -255,7 +284,7 @@ def _resolve_max_input_bytes() -> int:
     if raw_env is None:
         return DEFAULT_MAX_INPUT_BYTES
     raw_limit = raw_env.strip()
-    if not raw_limit or not raw_limit.isascii() or not raw_limit.isdigit():
+    if not _is_ascii_digits(raw_limit):
         _fail(f"Invalid CLEAN_TRANSCRIPT_MAX_BYTES value {raw_env!r}: must be a positive integer")
     limit = int(raw_limit)
     if limit <= 0 or limit > MAX_ALLOWED_INPUT_BYTES:
@@ -271,39 +300,43 @@ def _fail(message: str) -> NoReturn:
     sys.exit(1)
 
 
-def _read_input_file(path: str, max_bytes: int) -> str:
+def _open_regular_file(path: str, max_bytes: int) -> BinaryIO:
     # O_NONBLOCK prevents open() from hanging on POSIX FIFOs before S_ISREG is checked.
     open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, open_flags)
     try:
-        fd = os.open(path, open_flags)
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                _fail(f"Error reading {path}: path does not exist or is not a regular file")
-            if st.st_size > max_bytes:
-                _fail(
-                    f"Error reading {path}: file size ({st.st_size} bytes) exceeds limit ({max_bytes} bytes)"
-                )
-        except BaseException:
-            os.close(fd)
-            raise
-        chunks: List[bytes] = []
-        total = 0
-        with os.fdopen(fd, "rb") as f:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            _fail(f"Error reading {path}: path does not exist or is not a regular file")
+        if st.st_size > max_bytes:
+            _fail(
+                f"Error reading {path}: file size ({st.st_size} bytes) exceeds limit ({max_bytes} bytes)"
+            )
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "rb")
+
+
+def _read_input_file(path: str, max_bytes: int) -> str:
+    chunks: List[bytes] = []
+    total = 0
+    try:
+        with _open_regular_file(path, max_bytes) as f:
             while total <= max_bytes:
                 to_read = min(_READ_CHUNK_BYTES, (max_bytes + 1) - total)
                 chunk = f.read(to_read)
                 if not chunk:
                     break
-                chunks.append(chunk)
                 total += len(chunk)
-        raw_bytes = b"".join(chunks)
+                if total > max_bytes:
+                    _fail(f"Error reading {path}: file size exceeds limit ({max_bytes} bytes)")
+                chunks.append(chunk)
     except OSError as exc:
         _fail(f"Error reading {path}: {exc}")
 
-    if len(raw_bytes) > max_bytes:
-        _fail(f"Error reading {path}: file size exceeds limit ({max_bytes} bytes)")
-
+    raw_bytes = b"".join(chunks)
+    chunks.clear()
     return raw_bytes.decode("utf-8-sig", errors="replace")
 
 
@@ -320,18 +353,19 @@ def main():
     content = _read_input_file(args.input_file, _resolve_max_input_bytes())
     cleaned = clean_transcript(content)
 
-    if args.output is not None:
-        if not args.output.strip():
-            _fail("Error writing output: --output path must be non-empty")
-        try:
-            with open(args.output, "w", encoding="utf-8") as f:
-                f.write(cleaned)
-                f.write("\n")
-        except OSError as exc:
-            _fail(f"Error writing to {args.output}: {exc}")
-        print(f"Cleaned transcript written to {args.output}")
-    else:
+    if args.output is None:
         print(cleaned)
+        return
+
+    if not args.output.strip():
+        _fail("Error writing output: --output path must be non-empty")
+    try:
+        with open(args.output, "w", encoding="utf-8") as f:
+            f.write(cleaned)
+            f.write("\n")
+    except OSError as exc:
+        _fail(f"Error writing to {args.output}: {exc}")
+    print(f"Cleaned transcript written to {args.output}")
 
 
 if __name__ == "__main__":

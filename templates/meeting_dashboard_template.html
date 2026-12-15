@@ -914,8 +914,8 @@
         </div>
 
         <div class="graph-controls">
-          <button type="button" class="ctrl-btn" id="btn-zoom-in" onclick="graphZoomIn()" title="Zoom In" aria-label="Zoom In">+</button>
-          <button type="button" class="ctrl-btn" id="btn-zoom-out" onclick="graphZoomOut()" title="Zoom Out" aria-label="Zoom Out">-</button>
+          <button type="button" class="ctrl-btn" id="btn-zoom-in" onclick="zoomGraphAt(1.2)" title="Zoom In" aria-label="Zoom In">+</button>
+          <button type="button" class="ctrl-btn" id="btn-zoom-out" onclick="zoomGraphAt(0.82)" title="Zoom Out" aria-label="Zoom Out">-</button>
           <button type="button" class="ctrl-btn" id="btn-zoom-reset" onclick="graphResetZoom()" title="Reset View" aria-label="Reset View">Reset</button>
         </div>
 
@@ -1043,6 +1043,8 @@
       '#E11D48': 'var(--viz-rose-text)'
     };
     const PLACEHOLDER_DATES = new Set(['', 'YYYY-MM-DD', 'Not Specified', '[Not Specified]']);
+    const ALL_OWNERS = 'all';
+    const UNASSIGNED_OWNER = 'Unassigned';
     const CRITICAL_STATE = {
       UNASSIGNED_BLOCKER: 'UNASSIGNED BLOCKER',
       HARD_GATE: 'HARD GATE'
@@ -1050,6 +1052,7 @@
     const GRAPH_PHYSICS = {
       MIN_ZOOM: 0.4,
       MAX_ZOOM: 2.75,
+      DRAG_THRESHOLD_PX: 3,
       PADDING: 28,
       REPULSE_RANGE_SQ: 620 * 620,
       REPULSE_STRENGTH: -18000,
@@ -1111,7 +1114,7 @@
     }
 
     function isUnassignedAction(act) {
-      return act.assignee === 'Unassigned' || act.criticalState === CRITICAL_STATE.UNASSIGNED_BLOCKER;
+      return act.assignee === UNASSIGNED_OWNER || act.criticalState === CRITICAL_STATE.UNASSIGNED_BLOCKER;
     }
 
     function svgEl(tag, attrs, text) {
@@ -1148,7 +1151,6 @@
 
     let activeActionSubTab = 'table';
     let filteredActions = [];
-    let selectedActionOwner = 'all';
 
     function initDashboard(data) {
       document.getElementById('display-title').textContent = data.meetingTitle || 'Evaluation Dashboard';
@@ -1174,7 +1176,7 @@
       document.getElementById('display-impacts').innerHTML = (summary.impacts || []).map(i => `<li>${escapeHtml(i)}</li>`).join('');
       document.getElementById('display-risks').innerHTML = (summary.risks || []).map(r => `<li>${escapeHtml(r)}</li>`).join('');
 
-      renderRelationshipNodeMap(topics, data.relationships || [], { autoAnimate: false });
+      renderRelationshipNodeMap(topics, data.relationships || []);
       populateOwnerDropdown(actions);
       applyActionFilters();
       renderTopicAccordions(topics);
@@ -1230,7 +1232,8 @@
 
     function renderActiveActionSubview() {
       if (activeActionSubTab === 'kanban') {
-        renderOwnerLanes(filteredActions, selectedActionOwner);
+        const ownerSelect = document.getElementById('action-owner-select');
+        renderOwnerLanes(filteredActions, ownerSelect ? ownerSelect.value : ALL_OWNERS);
       } else {
         renderActionTable(filteredActions);
       }
@@ -1240,11 +1243,11 @@
       const searchInput = document.getElementById('action-search-input');
       const ownerSelect = document.getElementById('action-owner-select');
       const query = (searchInput ? searchInput.value : '').toLowerCase().trim();
-      selectedActionOwner = ownerSelect ? ownerSelect.value : 'all';
+      const selectedOwner = ownerSelect ? ownerSelect.value : ALL_OWNERS;
 
       const allActions = MEETING_DATA.actionItems || [];
       filteredActions = allActions.filter(item => {
-        const matchesOwner = selectedActionOwner === 'all' || item.assignee === selectedActionOwner;
+        const matchesOwner = selectedOwner === ALL_OWNERS || item.assignee === selectedOwner;
         if (!matchesOwner) return false;
         if (!query) return true;
         return (item.description || '').toLowerCase().includes(query) ||
@@ -1284,7 +1287,6 @@
       cx: 420,
       cy: 300,
       isInitialized: false,
-      isRendered: false,
       needsInitialLayout: false
     };
 
@@ -1302,23 +1304,20 @@
     }
 
     function zoomGraphAt(factor, pivotX, pivotY) {
-      const svg = document.getElementById('graph-svg');
-      const px = pivotX ?? (svg ? svg.clientWidth || 840 : 840) / 2;
-      const py = pivotY ?? (svg ? svg.clientHeight || 600 : 600) / 2;
       const newZoom = Math.min(GRAPH_PHYSICS.MAX_ZOOM, Math.max(GRAPH_PHYSICS.MIN_ZOOM, graphState.zoom * factor));
+      if (newZoom === graphState.zoom) return;
+      let px = pivotX;
+      let py = pivotY;
+      if (px == null || py == null) {
+        const svg = document.getElementById('graph-svg');
+        px = px ?? (svg ? svg.clientWidth || 840 : 840) / 2;
+        py = py ?? (svg ? svg.clientHeight || 600 : 600) / 2;
+      }
       const ratio = newZoom / graphState.zoom;
       graphState.panX = px - (px - graphState.panX) * ratio;
       graphState.panY = py - (py - graphState.panY) * ratio;
       graphState.zoom = newZoom;
       updateGraphViewportTransform();
-    }
-
-    function graphZoomIn() {
-      zoomGraphAt(1.2);
-    }
-
-    function graphZoomOut() {
-      zoomGraphAt(0.82);
     }
 
     function graphResetZoom() {
@@ -1328,24 +1327,22 @@
       updateGraphViewportTransform();
     }
 
+    function recenterGraphNodesToSvg() {
+      const svg = document.getElementById('graph-svg');
+      if (!svg || !svg.clientWidth || !svg.clientHeight) return;
+      const newCx = svg.clientWidth / 2;
+      const newCy = svg.clientHeight / 2;
+      const dx = newCx - graphState.cx;
+      const dy = newCy - graphState.cy;
+      graphState.cx = newCx;
+      graphState.cy = newCy;
+      if (dx === 0 && dy === 0) return;
+      graphState.nodes.forEach(n => { n.x += dx; n.y += dy; });
+    }
+
     function onGraphTabShown() {
-      if (!graphState.isRendered) {
-        renderRelationshipNodeMap(MEETING_DATA.topics || [], MEETING_DATA.relationships || [], { autoAnimate: true });
-        return;
-      }
       if (graphState.needsInitialLayout) {
-        const svg = document.getElementById('graph-svg');
-        if (svg && svg.clientWidth && svg.clientHeight) {
-          const newCx = svg.clientWidth / 2;
-          const newCy = svg.clientHeight / 2;
-          const dx = newCx - graphState.cx;
-          const dy = newCy - graphState.cy;
-          graphState.cx = newCx;
-          graphState.cy = newCy;
-          if (dx !== 0 || dy !== 0) {
-            graphState.nodes.forEach(n => { n.x += dx; n.y += dy; });
-          }
-        }
+        recenterGraphNodesToSvg();
         graphState.needsInitialLayout = false;
         wakeLayoutCalculation(120);
       } else if (graphState.ticksRemaining > 0) {
@@ -1453,23 +1450,69 @@
           <circle cx="0" cy="0" r="${node.r}" fill="#0F766E" stroke="var(--text-primary)" stroke-width="2"/>
           <text x="0" y="3" text-anchor="middle" fill="#FFFFFF" font-family="ui-monospace, monospace" font-size="10" font-weight="600">CORE GOAL</text>
         `;
-      } else {
-        const words = String(node.shortTitle || '').split(' ');
-        const splitIdx = Math.ceil(words.length / 2);
-        const line1 = escapeHtml(words.slice(0, splitIdx).join(' '));
-        const line2 = escapeHtml(words.slice(splitIdx).join(' '));
-        const safeColor = sanitizeHexColor(node.color, '#0D9488');
-        nodeG.innerHTML = `
-          <circle cx="0" cy="0" r="${node.r}" fill="var(--bg-surface)" stroke="${safeColor}" stroke-width="2.5"/>
-          <circle cx="0" cy="0" r="${node.r - 5}" fill="${hexToRgba(safeColor, 0.1)}" stroke="none"/>
-          <text x="0" y="${line2 ? -3 : 3}" text-anchor="middle" fill="var(--text-primary)" font-family="system-ui, sans-serif" font-size="10.5" font-weight="600">${line1}</text>
-          ${line2 ? `<text x="0" y="11" text-anchor="middle" fill="var(--text-secondary)" font-family="system-ui, sans-serif" font-size="9.5" font-weight="500">${line2}</text>` : ''}
-        `;
+        return nodeG;
       }
+
+      const words = String(node.shortTitle || '').split(' ');
+      const splitIdx = Math.ceil(words.length / 2);
+      const line1 = escapeHtml(words.slice(0, splitIdx).join(' '));
+      const line2 = escapeHtml(words.slice(splitIdx).join(' '));
+      const safeColor = sanitizeHexColor(node.color, '#0D9488');
+      nodeG.innerHTML = `
+        <circle cx="0" cy="0" r="${node.r}" fill="var(--bg-surface)" stroke="${safeColor}" stroke-width="2.5"/>
+        <circle cx="0" cy="0" r="${node.r - 5}" fill="${hexToRgba(safeColor, 0.1)}" stroke="none"/>
+        <text x="0" y="${line2 ? -3 : 3}" text-anchor="middle" fill="var(--text-primary)" font-family="system-ui, sans-serif" font-size="10.5" font-weight="600">${line1}</text>
+        ${line2 ? `<text x="0" y="11" text-anchor="middle" fill="var(--text-secondary)" font-family="system-ui, sans-serif" font-size="9.5" font-weight="500">${line2}</text>` : ''}
+      `;
       return nodeG;
     }
 
-    function renderRelationshipNodeMap(topics, relationships, options = {}) {
+    function createGraphLinkElement(link) {
+      if (link.isRadial) {
+        const line = svgEl('line', {
+          stroke: hexToRgba(link.color, 0.35),
+          'stroke-width': '1.5',
+          'stroke-dasharray': '4 4'
+        });
+        link.domLine = line;
+        return line;
+      }
+
+      const edgeG = svgEl('g', { class: 'edge-group' });
+      const line = svgEl('line', {
+        stroke: hexToRgba(link.color, 0.55),
+        'stroke-width': '2',
+        'marker-end': `url(#arrow-${link.paletteIdx})`
+      });
+      edgeG.appendChild(line);
+
+      if (link.label) {
+        link.domRect = svgEl('rect', {
+          width: GRAPH_PHYSICS.EDGE_LABEL_WIDTH,
+          height: GRAPH_PHYSICS.EDGE_LABEL_HEIGHT,
+          rx: 4,
+          fill: 'var(--bg-surface)',
+          stroke: hexToRgba(link.color, 0.6),
+          'stroke-width': '1'
+        });
+        edgeG.appendChild(link.domRect);
+
+        link.domText = svgEl('text', {
+          'text-anchor': 'middle',
+          fill: resolveTextAccentColor(link.color),
+          'font-family': 'ui-monospace, monospace',
+          'font-size': '9.5',
+          'font-weight': '600'
+        }, link.label);
+        edgeG.appendChild(link.domText);
+      }
+
+      link.domG = edgeG;
+      link.domLine = line;
+      return edgeG;
+    }
+
+    function renderRelationshipNodeMap(topics, relationships) {
       const svg = document.getElementById('graph-svg');
       const defs = document.getElementById('graph-defs');
       const gridLayer = document.getElementById('graph-grid-layer');
@@ -1515,53 +1558,8 @@
       const nodesFrag = document.createDocumentFragment();
 
       links.forEach(link => {
-        if (link.isRadial) {
-          const line = svgEl('line', {
-            stroke: hexToRgba(link.color, 0.35),
-            'stroke-width': '1.5',
-            'stroke-dasharray': '4 4'
-          });
-          linksFrag.appendChild(line);
-          link.domLine = line;
-          return;
-        }
-
-        const edgeG = svgEl('g', { class: 'edge-group' });
-        const line = svgEl('line', {
-          stroke: hexToRgba(link.color, 0.55),
-          'stroke-width': '2',
-          'marker-end': `url(#arrow-${link.paletteIdx})`
-        });
-        edgeG.appendChild(line);
-
-        let labelBgRect = null;
-        let labelTextEl = null;
-        if (link.label) {
-          labelBgRect = svgEl('rect', {
-            width: GRAPH_PHYSICS.EDGE_LABEL_WIDTH,
-            height: GRAPH_PHYSICS.EDGE_LABEL_HEIGHT,
-            rx: 4,
-            fill: 'var(--bg-surface)',
-            stroke: hexToRgba(link.color, 0.6),
-            'stroke-width': '1'
-          });
-          edgeG.appendChild(labelBgRect);
-
-          labelTextEl = svgEl('text', {
-            'text-anchor': 'middle',
-            fill: resolveTextAccentColor(link.color),
-            'font-family': 'ui-monospace, monospace',
-            'font-size': '9.5',
-            'font-weight': '600'
-          }, link.label);
-          edgeG.appendChild(labelTextEl);
-        }
-
-        edgesFrag.appendChild(edgeG);
-        link.domG = edgeG;
-        link.domLine = line;
-        link.domRect = labelBgRect;
-        link.domText = labelTextEl;
+        const el = createGraphLinkElement(link);
+        (link.isRadial ? linksFrag : edgesFrag).appendChild(el);
       });
 
       nodes.forEach(node => {
@@ -1579,15 +1577,9 @@
         graphState.isInitialized = true;
       }
 
-      graphState.isRendered = true;
       updateGraphViewportTransform();
       syncGraphDom();
-
-      const autoAnimate = options.autoAnimate !== false;
-      graphState.needsInitialLayout = !autoAnimate;
-      if (autoAnimate) {
-        wakeLayoutCalculation(120);
-      }
+      graphState.needsInitialLayout = true;
     }
 
     function wakeLayoutCalculation(ticks) {
@@ -1640,8 +1632,15 @@
 
       svg.addEventListener('wheel', (e) => {
         e.preventDefault();
+        const zoomingIn = e.deltaY < 0;
+        if (
+          (zoomingIn && graphState.zoom >= GRAPH_PHYSICS.MAX_ZOOM) ||
+          (!zoomingIn && graphState.zoom <= GRAPH_PHYSICS.MIN_ZOOM)
+        ) {
+          return;
+        }
         const rect = svg.getBoundingClientRect();
-        zoomGraphAt(e.deltaY < 0 ? 1.12 : 0.89, e.clientX - rect.left, e.clientY - rect.top);
+        zoomGraphAt(zoomingIn ? 1.12 : 0.89, e.clientX - rect.left, e.clientY - rect.top);
       }, { passive: false });
 
       svg.addEventListener('mousedown', (e) => {
@@ -1658,18 +1657,22 @@
           graphState.panX = e.clientX - graphState.panStartX;
           graphState.panY = e.clientY - graphState.panStartY;
           updateGraphViewportTransform();
-        } else if (graphState.draggedNode) {
-          if (Math.abs(e.clientX - graphState.dragStartX) > 3 || Math.abs(e.clientY - graphState.dragStartY) > 3) {
-            graphState.hasDraggedMoved = true;
-          }
-          const rect = graphState.svgRect || svg.getBoundingClientRect();
-          graphState.draggedNode.x = (e.clientX - rect.left - graphState.panX) / graphState.zoom;
-          graphState.draggedNode.y = (e.clientY - rect.top - graphState.panY) / graphState.zoom;
-          graphState.draggedNode.vx = 0;
-          graphState.draggedNode.vy = 0;
-          graphState.dragMovedThisFrame = true;
-          wakeLayoutCalculation(40);
+          return;
         }
+        if (!graphState.draggedNode) return;
+        if (
+          Math.abs(e.clientX - graphState.dragStartX) > GRAPH_PHYSICS.DRAG_THRESHOLD_PX ||
+          Math.abs(e.clientY - graphState.dragStartY) > GRAPH_PHYSICS.DRAG_THRESHOLD_PX
+        ) {
+          graphState.hasDraggedMoved = true;
+        }
+        const rect = graphState.svgRect || svg.getBoundingClientRect();
+        graphState.draggedNode.x = (e.clientX - rect.left - graphState.panX) / graphState.zoom;
+        graphState.draggedNode.y = (e.clientY - rect.top - graphState.panY) / graphState.zoom;
+        graphState.draggedNode.vx = 0;
+        graphState.draggedNode.vy = 0;
+        graphState.dragMovedThisFrame = true;
+        wakeLayoutCalculation(40);
       });
 
       window.addEventListener('mouseup', () => {
@@ -1683,6 +1686,24 @@
           graphState.dragMovedThisFrame = false;
         }
       });
+    }
+
+    function separateOverlappingNodes(n1, n2, nx, ny, overlap, draggedNode) {
+      if (n1 === draggedNode) {
+        n2.x += nx * overlap;
+        n2.y += ny * overlap;
+        return;
+      }
+      if (n2 === draggedNode) {
+        n1.x -= nx * overlap;
+        n1.y -= ny * overlap;
+        return;
+      }
+      const half = overlap * 0.5;
+      n1.x -= nx * half;
+      n1.y -= ny * half;
+      n2.x += nx * half;
+      n2.y += ny * half;
     }
 
     function applyNodeRepulsion(nodes, draggedNode) {
@@ -1703,20 +1724,7 @@
           const ny = dy / dist;
 
           if (dist < minDist) {
-            const overlap = minDist - dist;
-            if (n1 === draggedNode) {
-              n2.x += nx * overlap;
-              n2.y += ny * overlap;
-            } else if (n2 === draggedNode) {
-              n1.x -= nx * overlap;
-              n1.y -= ny * overlap;
-            } else {
-              const half = overlap * 0.5;
-              n1.x -= nx * half;
-              n1.y -= ny * half;
-              n2.x += nx * half;
-              n2.y += ny * half;
-            }
+            separateOverlappingNodes(n1, n2, nx, ny, minDist - dist, draggedNode);
           }
 
           if (distSq < GRAPH_PHYSICS.REPULSE_RANGE_SQ) {
@@ -1771,14 +1779,13 @@
 
       for (let i = 0; i < graphState.links.length; i++) {
         const link = graphState.links[i];
-        if (link.isRadial && link.domLine) {
+        if (link.isRadial) {
           link.domLine.setAttribute('x1', link.from.x);
           link.domLine.setAttribute('y1', link.from.y);
           link.domLine.setAttribute('x2', link.to.x);
           link.domLine.setAttribute('y2', link.to.y);
           continue;
         }
-        if (link.isRadial || !link.domG) continue;
 
         const dx = link.to.x - link.from.x;
         const dy = link.to.y - link.from.y;
@@ -1807,9 +1814,7 @@
 
       for (let i = 0; i < graphState.nodes.length; i++) {
         const node = graphState.nodes[i];
-        if (node.domG) {
-          node.domG.setAttribute('transform', `translate(${node.x}, ${node.y})`);
-        }
+        node.domG.setAttribute('transform', `translate(${node.x}, ${node.y})`);
       }
     }
 
@@ -1848,7 +1853,7 @@
       });
 
       graphState.nodes.forEach(n => {
-        if (n.domG) n.domG.classList.toggle('dimmed', !connectedNodeIds.has(n.id));
+        n.domG.classList.toggle('dimmed', !connectedNodeIds.has(n.id));
       });
       graphState.links.forEach(l => {
         if (l.domG) l.domG.classList.toggle('dimmed', l.from.id !== node.id && l.to.id !== node.id);
@@ -1877,13 +1882,13 @@
         graphState.lastFocusedNodeEl.focus();
         graphState.lastFocusedNodeEl = null;
       }
-      graphState.nodes.forEach(n => n.domG && n.domG.classList.remove('dimmed'));
+      graphState.nodes.forEach(n => n.domG.classList.remove('dimmed'));
       graphState.links.forEach(l => l.domG && l.domG.classList.remove('dimmed'));
     }
 
     function filterGraphNodes(query) {
-      const q = (query || '').toLowerCase().trim();
-      if (!q) {
+      const normalizedQuery = (query || '').toLowerCase().trim();
+      if (!normalizedQuery) {
         closeInspector(false);
         return;
       }
@@ -1892,16 +1897,16 @@
       let firstMatch = null;
       graphState.nodes.forEach(n => {
         const matches = !n.isRoot && (
-          (n.title || '').toLowerCase().includes(q) ||
-          (n.shortTitle || '').toLowerCase().includes(q) ||
-          (n.topicData.context || '').toLowerCase().includes(q) ||
-          (n.topicData.rationale || '').toLowerCase().includes(q)
+          (n.title || '').toLowerCase().includes(normalizedQuery) ||
+          (n.shortTitle || '').toLowerCase().includes(normalizedQuery) ||
+          (n.topicData.context || '').toLowerCase().includes(normalizedQuery) ||
+          (n.topicData.rationale || '').toLowerCase().includes(normalizedQuery)
         );
         if (matches) {
           matchedIds.add(n.id);
           if (!firstMatch) firstMatch = n;
         }
-        if (n.domG) n.domG.classList.toggle('dimmed', !matches);
+        n.domG.classList.toggle('dimmed', !matches);
       });
 
       graphState.links.forEach(l => {
@@ -1928,19 +1933,36 @@
         const ownerMarkup = isUnassigned
           ? '<span class="status-critical">[BLOCKER: UNASSIGNED]</span>'
           : `<span>${escapeHtml(act.assignee)}</span>`;
+        const deadlineColor = isUnassigned ? 'var(--viz-rose-text)' : 'var(--viz-teal-text)';
         const deadlineMarkup = isGate
           ? `<span style="color: var(--viz-amber-text); font-weight: 600;">${escapeHtml(act.deadline)}</span> <span class="status-warning">[HARD GATE]</span>`
-          : `<span style="color: ${isUnassigned ? 'var(--viz-rose-text)' : 'var(--viz-teal-text)'}; font-weight: 500;">${escapeHtml(act.deadline)}</span>`;
+          : `<span style="color: ${deadlineColor}; font-weight: 500;">${escapeHtml(act.deadline)}</span>`;
 
         return `
           <tr>
             <td>${escapeHtml(act.description)}</td>
             <td>${ownerMarkup}</td>
             <td>${deadlineMarkup}</td>
-            <td style="color: var(--text-secondary);">${escapeHtml(act.deliverable || '')}</td>
+            <td style="color: var(--text-secondary);">${escapeHtml(act.deliverable)}</td>
           </tr>
         `;
       }).join('');
+    }
+
+    function renderLaneTaskCard(task) {
+      const taskUnassigned = isUnassignedAction(task);
+      const deadlineColor = taskUnassigned ? 'var(--viz-rose-text)' : 'var(--viz-teal-text)';
+      return `
+        <div class="lane-task-row">
+          <div class="lane-task-desc">${escapeHtml(task.description)}</div>
+          <div class="lane-task-deliverable">${escapeHtml(task.deliverable)}</div>
+          <div class="lane-task-meta">
+            <span style="color: ${deadlineColor};">${escapeHtml(task.deadline)}</span>
+            ${taskUnassigned ? '<span class="status-critical">[UNASSIGNED]</span>' : ''}
+            ${task.criticalState === CRITICAL_STATE.HARD_GATE ? '<span class="status-warning">[HARD GATE]</span>' : ''}
+          </div>
+        </div>
+      `;
     }
 
     function renderOwnerLanes(actions, selectedOwner) {
@@ -1954,7 +1976,7 @@
         else tasksByOwner.set(act.assignee, [act]);
       });
 
-      const assignees = selectedOwner && selectedOwner !== 'all'
+      const assignees = selectedOwner && selectedOwner !== ALL_OWNERS
         ? [selectedOwner]
         : Array.from(tasksByOwner.keys());
 
@@ -1965,27 +1987,14 @@
 
       container.innerHTML = assignees.map(owner => {
         const tasks = tasksByOwner.get(owner) || [];
-        const ownerUnassigned = owner === 'Unassigned';
+        const ownerUnassigned = owner === UNASSIGNED_OWNER;
         return `
           <div class="lane-column">
             <div class="lane-header">
               <span class="lane-owner" style="color: ${ownerUnassigned ? 'var(--viz-rose-text)' : 'var(--text-primary)'};">${escapeHtml(owner)}${ownerUnassigned ? ' [UNASSIGNED]' : ''}</span>
               <span class="lane-count">${tasks.length}</span>
             </div>
-            ${tasks.map(t => {
-              const taskUnassigned = isUnassignedAction(t);
-              return `
-              <div class="lane-task-row">
-                <div class="lane-task-desc">${escapeHtml(t.description)}</div>
-                <div class="lane-task-deliverable">${escapeHtml(t.deliverable || '')}</div>
-                <div class="lane-task-meta">
-                  <span style="color: ${taskUnassigned ? 'var(--viz-rose-text)' : 'var(--viz-teal-text)'};">${escapeHtml(t.deadline)}</span>
-                  ${taskUnassigned ? '<span class="status-critical">[UNASSIGNED]</span>' : ''}
-                  ${t.criticalState === CRITICAL_STATE.HARD_GATE ? '<span class="status-warning">[HARD GATE]</span>' : ''}
-                </div>
-              </div>
-            `;
-            }).join('')}
+            ${tasks.map(renderLaneTaskCard).join('')}
           </div>
         `;
       }).join('');
@@ -2004,8 +2013,7 @@
       }, 2000);
     }
 
-    function exportTextArtifact(text, filename, mimeType, triggerBtn) {
-      let downloaded = false;
+    function triggerBlobDownload(text, filename, mimeType) {
       try {
         const blob = new Blob([text], { type: mimeType });
         const url = URL.createObjectURL(blob);
@@ -2016,11 +2024,14 @@
         a.click();
         a.remove();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
-        downloaded = true;
+        return true;
       } catch (e) {
-        downloaded = false;
+        return false;
       }
+    }
 
+    function exportTextArtifact(text, filename, mimeType, triggerBtn) {
+      const downloaded = triggerBlobDownload(text, filename, mimeType);
       if (downloaded) {
         flashExportStatus(triggerBtn, 'Downloaded');
       }
@@ -2044,10 +2055,10 @@
       const lines = ['Action Item,Assigned To,Deadline,Acceptance Criteria'];
       actions.forEach(a => {
         lines.push([
-          sanitizeCsvCell(a.description || ''),
-          sanitizeCsvCell(a.assignee || ''),
-          sanitizeCsvCell(a.deadline || ''),
-          sanitizeCsvCell(a.deliverable || '')
+          sanitizeCsvCell(a.description),
+          sanitizeCsvCell(a.assignee),
+          sanitizeCsvCell(a.deadline),
+          sanitizeCsvCell(a.deliverable)
         ].join(','));
       });
       exportTextArtifact(
@@ -2065,7 +2076,7 @@
         '| :--- | :--- | :--- | :--- |'
       ];
       actions.forEach(a => {
-        lines.push(`| ${sanitizeMdCell(a.description)} | ${sanitizeMdCell(a.assignee)} | ${sanitizeMdCell(a.deadline)} | ${sanitizeMdCell(a.deliverable || '')} |`);
+        lines.push(`| ${sanitizeMdCell(a.description)} | ${sanitizeMdCell(a.assignee)} | ${sanitizeMdCell(a.deadline)} | ${sanitizeMdCell(a.deliverable)} |`);
       });
       exportTextArtifact(
         lines.join('\n'),
@@ -2078,28 +2089,28 @@
     function renderTopicAccordions(topics) {
       const container = document.getElementById('topics-accordion-list');
       if (!container) return;
-      container.innerHTML = topics.map((t, idx) => {
+      container.innerHTML = topics.map((topic, idx) => {
         const isOpen = idx === 0;
-        const accentText = resolveTextAccentColor(t.color || PALETTE[(idx + 1) % PALETTE.length]);
+        const accentText = resolveTextAccentColor(topic.color || PALETTE[(idx + 1) % PALETTE.length]);
         const badgeNum = String(idx + 1).padStart(2, '0');
         return `
         <div class="record-item">
           <button type="button" class="record-header" id="topic-btn-${idx}" aria-expanded="${isOpen ? 'true' : 'false'}" aria-controls="topic-body-${idx}" onclick="toggleAccordion(${idx})">
-            <span><span style="font-family: var(--font-mono); color: ${accentText}; margin-right: 0.5rem;">${badgeNum}</span>${escapeHtml(t.title)}</span>
+            <span><span style="font-family: var(--font-mono); color: ${accentText}; margin-right: 0.5rem;">${badgeNum}</span>${escapeHtml(topic.title)}</span>
             <span class="record-toggle-indicator" id="record-ind-${idx}">${isOpen ? '[OPEN]' : '[CLOSED]'}</span>
           </button>
           <div class="record-body ${isOpen ? 'open' : ''}" id="topic-body-${idx}" role="region" aria-labelledby="topic-btn-${idx}">
             <div class="record-field">
               <span class="record-field-label">Discussion Details (What Was Said)</span>
-              <p class="record-field-text">${escapeHtml(t.context || '')} ${escapeHtml(t.explanation || '')}</p>
+              <p class="record-field-text">${escapeHtml(topic.context)} ${escapeHtml(topic.explanation)}</p>
             </div>
             <div class="record-field">
               <span class="record-field-label">Points Raised &amp; Rationale</span>
-              <p class="record-field-text">${escapeHtml(t.rationale || '')}</p>
+              <p class="record-field-text">${escapeHtml(topic.rationale)}</p>
             </div>
             <div class="record-field" style="grid-column: 1 / -1;">
               <span class="record-field-label" style="color: var(--viz-emerald-text);">Key Conclusion</span>
-              <p class="record-field-text" style="color: var(--text-primary); font-weight: 500;">${escapeHtml(t.conclusion || '')}</p>
+              <p class="record-field-text" style="color: var(--text-primary); font-weight: 500;">${escapeHtml(topic.conclusion)}</p>
             </div>
           </div>
         </div>
@@ -2109,13 +2120,12 @@
 
     function toggleAccordion(idx) {
       const el = document.getElementById('topic-body-' + idx);
+      if (!el) return;
       const btn = document.getElementById('topic-btn-' + idx);
       const ind = document.getElementById('record-ind-' + idx);
-      if (el) {
-        const isOpen = el.classList.toggle('open');
-        if (btn) btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
-        if (ind) ind.textContent = isOpen ? '[OPEN]' : '[CLOSED]';
-      }
+      const isOpen = el.classList.toggle('open');
+      if (btn) btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+      if (ind) ind.textContent = isOpen ? '[OPEN]' : '[CLOSED]';
     }
 
     function renderAccolades(accolades) {
@@ -2151,7 +2161,7 @@
           : '';
         return `
           <figure class="accolade-item">
-            <blockquote class="accolade-quote">&quot;${escapeHtml(item.quote || '')}&quot;</blockquote>
+            <blockquote class="accolade-quote">&quot;${escapeHtml(item.quote)}&quot;</blockquote>
             ${speakerMarkup}
           </figure>
         `;
@@ -2180,11 +2190,10 @@
     })();
 
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') {
-        const drawer = document.getElementById('inspector-drawer');
-        if (drawer && drawer.classList.contains('open')) {
-          closeInspector();
-        }
+      if (e.key !== 'Escape') return;
+      const drawer = document.getElementById('inspector-drawer');
+      if (drawer && drawer.classList.contains('open')) {
+        closeInspector();
       }
     });
 

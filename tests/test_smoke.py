@@ -73,14 +73,19 @@ def _clean_cli_env(**overrides) -> dict:
     return env
 
 
+def _collect_body_attrs(dom_html: str) -> _BodyAttrCollector:
+    collector = _BodyAttrCollector()
+    collector.feed(dom_html)
+    return collector
+
+
 def _dump_dom(chrome_bin: str, html_path: Path) -> str:
-    profile_dir = tempfile.mkdtemp(prefix="mts_chrome_")
     chrome_env = {
         k: v
         for k, v in os.environ.items()
         if k.lower() not in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
     }
-    try:
+    with tempfile.TemporaryDirectory(prefix="mts_chrome_", ignore_cleanup_errors=True) as profile_dir:
         return subprocess.check_output(
             [
                 chrome_bin,
@@ -99,8 +104,6 @@ def _dump_dom(chrome_bin: str, html_path: Path) -> str:
             env=chrome_env,
             timeout=30,
         )
-    finally:
-        shutil.rmtree(profile_dir, ignore_errors=True)
 
 
 class TestCleanTranscript(unittest.TestCase):
@@ -167,13 +170,15 @@ class TestCleanTranscript(unittest.TestCase):
         self.assertEqual(cleaned, "Alice: First. Second.")
 
     def test_spoken_lines_and_documented_formats_idempotent(self):
-        # Spoken dialogue lines starting with NOTE/STYLE/numbers must never be silently dropped.
+        # Spoken dialogue lines starting with NOTE/STYLE/numbers and pathological lines must stay fast & intact.
         spoken_plain = (
             "NOTES on Q3 rollout are finalized.\n"
             "STYLE guide must be followed.\n"
             "42\n"
             "²\n"
             "Let's meet at 10:00\n"
+            "<v" + ".cls" * 40 + " malformed\n"
+            "a" + " " * 2000 + "b\n"
         )
         cleaned_spoken = clean_transcript.clean_transcript(spoken_plain)
         self.assertIn("NOTES on Q3 rollout are finalized.", cleaned_spoken)
@@ -183,115 +188,101 @@ class TestCleanTranscript(unittest.TestCase):
         self.assertIn("Let's meet at 10:00", cleaned_spoken)
         self.assertEqual(clean_transcript.clean_transcript(cleaned_spoken), cleaned_spoken)
 
-        # Format 1.1: Speaker name & AM/PM clock time on separate lines (must be idempotent).
-        fmt_1_1 = (
-            "Jane Doe\n"
-            "10:02 AM\n"
-            "Let's review the architectural migration plan for Q3.\n\n"
-            "John Smith\n"
-            "10:03 AM\n"
-            "I prepared the latency benchmarks.\n"
-        )
-        cleaned_1_1 = clean_transcript.clean_transcript(fmt_1_1)
-        self.assertEqual(
-            cleaned_1_1,
-            "Jane Doe: Let's review the architectural migration plan for Q3.\n\n"
-            "John Smith: I prepared the latency benchmarks.",
-        )
-        self.assertEqual(clean_transcript.clean_transcript(cleaned_1_1), cleaned_1_1)
+        format_cases = [
+            (
+                "format_1_1_separate_clock_line",
+                (
+                    "Jane Doe\n"
+                    "10:02 AM\n"
+                    "Let's review the architectural migration plan for Q3.\n\n"
+                    "John Smith\n"
+                    "10:03 AM\n"
+                    "I prepared the latency benchmarks.\n"
+                ),
+                "Jane Doe: Let's review the architectural migration plan for Q3.\n\n"
+                "John Smith: I prepared the latency benchmarks.",
+            ),
+            (
+                "format_1_4_segmented_timestamp",
+                (
+                    "0:0:1.0 -> 0:0:4.0\n"
+                    "Jane Doe\n"
+                    "We need to finalize the Q3 infrastructure budget.\n\n"
+                    "0:0:5.0 -> 0:0:11.0\n"
+                    "Alex Johnson\n"
+                    "The primary cost driver is multi-region replication.\n"
+                ),
+                "Jane Doe: We need to finalize the Q3 infrastructure budget.\n\n"
+                "Alex Johnson: The primary cost driver is multi-region replication.",
+            ),
+            (
+                "format_1_5_inline_timestamp_diarized",
+                (
+                    "Jane Doe 00:00\n"
+                    "Let's walk through the schema evolution strategy.\n\n"
+                    "John Smith 00:45\n"
+                    "We are proposing Protocol Buffers over JSON Schema.\n"
+                ),
+                "Jane Doe: Let's walk through the schema evolution strategy.\n\n"
+                "John Smith: We are proposing Protocol Buffers over JSON Schema.",
+            ),
+            (
+                "unicode_and_role_speakers",
+                (
+                    "José García: First point.\n"
+                    "José García: Second point.\n"
+                    "Dr. O'Connor: Confirmed.\n"
+                    "Sarah Lin (Architect): Approved.\n"
+                    "Maya Patel (9:02 AM): Ready for staging.\n"
+                ),
+                "José García: First point. Second point.\n\n"
+                "Dr. O'Connor: Confirmed.\n\n"
+                "Sarah Lin (Architect): Approved.\n\n"
+                "Maya Patel: Ready for staging.",
+            ),
+        ]
+        for label, raw_input, expected in format_cases:
+            with self.subTest(format=label):
+                cleaned = clean_transcript.clean_transcript(raw_input)
+                self.assertEqual(cleaned, expected)
+                self.assertEqual(clean_transcript.clean_transcript(cleaned), cleaned)
 
-        # Format 1.4: Segmented timestamp followed by bare speaker name and dialogue.
-        fmt_1_4 = (
-            "0:0:1.0 -> 0:0:4.0\n"
-            "Jane Doe\n"
-            "We need to finalize the Q3 infrastructure budget.\n\n"
-            "0:0:5.0 -> 0:0:11.0\n"
-            "Alex Johnson\n"
-            "The primary cost driver is multi-region replication.\n"
-        )
-        cleaned_1_4 = clean_transcript.clean_transcript(fmt_1_4)
-        self.assertEqual(
-            cleaned_1_4,
-            "Jane Doe: We need to finalize the Q3 infrastructure budget.\n\n"
-            "Alex Johnson: The primary cost driver is multi-region replication.",
-        )
-        self.assertEqual(clean_transcript.clean_transcript(cleaned_1_4), cleaned_1_4)
-
-        # Format 1.5: Inline timestamp & diarized transcript.
-        fmt_1_5 = (
-            "Jane Doe 00:00\n"
-            "Let's walk through the schema evolution strategy.\n\n"
-            "John Smith 00:45\n"
-            "We are proposing Protocol Buffers over JSON Schema.\n"
-        )
-        cleaned_1_5 = clean_transcript.clean_transcript(fmt_1_5)
-        self.assertEqual(
-            cleaned_1_5,
-            "Jane Doe: Let's walk through the schema evolution strategy.\n\n"
-            "John Smith: We are proposing Protocol Buffers over JSON Schema.",
-        )
-        self.assertEqual(clean_transcript.clean_transcript(cleaned_1_5), cleaned_1_5)
-
-        # Unicode, apostrophe, parenthesized role, and parenthesized AM/PM timestamp speakers.
-        unicode_speakers = (
-            "José García: First point.\n"
-            "José García: Second point.\n"
-            "Dr. O'Connor: Confirmed.\n"
-            "Sarah Lin (Architect): Approved.\n"
-            "Maya Patel (9:02 AM): Ready for staging.\n"
-        )
-        cleaned_unicode = clean_transcript.clean_transcript(unicode_speakers)
-        self.assertEqual(
-            cleaned_unicode,
-            "José García: First point. Second point.\n\n"
-            "Dr. O'Connor: Confirmed.\n\n"
-            "Sarah Lin (Architect): Approved.\n\n"
-            "Maya Patel: Ready for staging.",
-        )
-        self.assertEqual(clean_transcript.clean_transcript(cleaned_unicode), cleaned_unicode)
-
-    def test_cli_stdout_output_and_size_guard(self):
-        sample_in = str(REPO_ROOT / "examples" / "sample_meeting_transcript.txt")
+    @staticmethod
+    def _run_clean_cli(*args, env=None, timeout=None, check=False):
         script_path = str(REPO_ROOT / "scripts" / "clean_transcript.py")
-        clean_env = _clean_cli_env()
-
-        proc = subprocess.run(
-            [sys.executable, script_path, sample_in],
+        return subprocess.run(
+            [sys.executable, script_path, *args],
             capture_output=True,
             text=True,
             encoding="utf-8",
-            env=clean_env,
-            check=True,
+            env=_clean_cli_env() if env is None else env,
+            timeout=timeout,
+            check=check,
         )
+
+    def test_cli_stdout_and_output_file(self):
+        sample_in = str(REPO_ROOT / "examples" / "sample_meeting_transcript.txt")
+        proc = self._run_clean_cli(sample_in, check=True)
         self.assertIn("Sarah Lin:", proc.stdout)
         self.assertNotIn("[00:00:02]", proc.stdout)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             out_path = Path(tmpdir) / "cleaned.txt"
-            subprocess.run(
-                [sys.executable, script_path, sample_in, "--output", str(out_path)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                env=clean_env,
-                check=True,
-            )
+            self._run_clean_cli(sample_in, "--output", str(out_path), check=True)
             self.assertIn("Marcus Vance:", out_path.read_text(encoding="utf-8"))
 
             # Explicit empty/whitespace --output must fail closed and never dump to stdout.
             for bad_output in ("", "   "):
                 with self.subTest(bad_output=bad_output):
-                    bad_out_proc = subprocess.run(
-                        [sys.executable, script_path, sample_in, "--output", bad_output],
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        env=clean_env,
-                    )
+                    bad_out_proc = self._run_clean_cli(sample_in, "--output", bad_output)
                     self.assertNotEqual(bad_out_proc.returncode, 0)
                     self.assertEqual(bad_out_proc.stdout, "")
                     self.assertIn("--output", bad_out_proc.stderr)
 
+    def test_cli_size_and_env_limits(self):
+        sample_in = str(REPO_ROOT / "examples" / "sample_meeting_transcript.txt")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
             # Exact size boundary (len == max_bytes passes; len == max_bytes + 1 fails) + chunked huge limit.
             small_path = Path(tmpdir) / "small.txt"
             small_payload = "José García: Latency ✓\n".encode("utf-8")
@@ -302,107 +293,84 @@ class TestCleanTranscript(unittest.TestCase):
                 "José García: Latency ✓\n",
             )
 
-            exact_proc = subprocess.run(
-                [sys.executable, script_path, str(small_path)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
+            exact_proc = self._run_clean_cli(
+                str(small_path),
                 env=_clean_cli_env(CLEAN_TRANSCRIPT_MAX_BYTES=str(len(small_payload))),
             )
             self.assertEqual(exact_proc.returncode, 0)
             self.assertIn("José García: Latency ✓", exact_proc.stdout)
 
-            over_proc = subprocess.run(
-                [sys.executable, script_path, str(small_path)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
+            over_proc = self._run_clean_cli(
+                str(small_path),
                 env=_clean_cli_env(CLEAN_TRANSCRIPT_MAX_BYTES=str(len(small_payload) - 1)),
             )
             self.assertNotEqual(over_proc.returncode, 0)
             self.assertIn("exceeds limit", over_proc.stderr)
 
+        rejected = self._run_clean_cli(
+            sample_in,
+            env=_clean_cli_env(CLEAN_TRANSCRIPT_MAX_BYTES="128"),
+        )
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("exceeds limit", rejected.stderr)
+
+        bad_limits = ("", "   ", "0", "-1", "10MB", "²", str(sys.maxsize - 1), str(sys.maxsize), "1000000000000")
+        with ThreadPoolExecutor(max_workers=min(len(bad_limits), os.cpu_count() or 4)) as pool:
+            futures = {
+                limit: pool.submit(
+                    self._run_clean_cli,
+                    sample_in,
+                    env=_clean_cli_env(CLEAN_TRANSCRIPT_MAX_BYTES=limit),
+                )
+                for limit in bad_limits
+            }
+            for bad_limit, fut in futures.items():
+                with self.subTest(bad_limit=bad_limit):
+                    bad_proc = fut.result()
+                    self.assertNotEqual(bad_proc.returncode, 0)
+                    self.assertIn("CLEAN_TRANSCRIPT_MAX_BYTES", bad_proc.stderr)
+
+    def test_cli_cp1252_encoding_and_special_files(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            small_path = Path(tmpdir) / "small.txt"
+            small_path.write_bytes("José García: Latency ✓\n".encode("utf-8"))
+
             # Simulated Windows cp1252 stdio must reconfigure to UTF-8 and never crash with UnicodeEncodeError.
             cp1252_env = _clean_cli_env(PYTHONIOENCODING="cp1252", PYTHONUTF8="0")
-            cp1252_proc = subprocess.run(
-                [sys.executable, script_path, str(small_path)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                env=cp1252_env,
-            )
+            cp1252_proc = self._run_clean_cli(str(small_path), env=cp1252_env)
             self.assertEqual(cp1252_proc.returncode, 0, cp1252_proc.stderr)
             self.assertIn("José García: Latency ✓", cp1252_proc.stdout)
 
-            cp1252_err = subprocess.run(
-                [sys.executable, script_path, str(small_path)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
+            cp1252_err = self._run_clean_cli(
+                str(small_path),
                 env=dict(cp1252_env, CLEAN_TRANSCRIPT_MAX_BYTES="²"),
             )
             self.assertNotEqual(cp1252_err.returncode, 0)
             self.assertIn("CLEAN_TRANSCRIPT_MAX_BYTES", cp1252_err.stderr)
 
-            missing = subprocess.run(
-                [sys.executable, script_path, str(Path(tmpdir) / "nonexistent.txt")],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                env=clean_env,
-            )
+            missing = self._run_clean_cli(str(Path(tmpdir) / "nonexistent.txt"))
             self.assertNotEqual(missing.returncode, 0)
             self.assertIn("Error reading", missing.stderr)
 
             if hasattr(os, "mkfifo"):
                 fifo_path = Path(tmpdir) / "pipe.vtt"
                 os.mkfifo(fifo_path)
-                fifo_proc = subprocess.run(
-                    [sys.executable, script_path, str(fifo_path)],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    env=clean_env,
-                    timeout=5,
-                )
+                fifo_proc = self._run_clean_cli(str(fifo_path), timeout=5)
                 self.assertNotEqual(fifo_proc.returncode, 0)
                 self.assertIn("not a regular file", fifo_proc.stderr)
-
-        env = _clean_cli_env(CLEAN_TRANSCRIPT_MAX_BYTES="128")
-        rejected = subprocess.run(
-            [sys.executable, script_path, sample_in],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            env=env,
-        )
-        self.assertNotEqual(rejected.returncode, 0)
-        self.assertIn("exceeds limit", rejected.stderr)
-
-        for bad_limit in ("", "   ", "0", "-1", "10MB", "²", str(sys.maxsize - 1), str(sys.maxsize), "1000000000000"):
-            with self.subTest(bad_limit=bad_limit):
-                bad_proc = subprocess.run(
-                    [sys.executable, script_path, sample_in],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    env=_clean_cli_env(CLEAN_TRANSCRIPT_MAX_BYTES=bad_limit),
-                )
-                self.assertNotEqual(bad_proc.returncode, 0)
-                self.assertIn("CLEAN_TRANSCRIPT_MAX_BYTES", bad_proc.stderr)
 
 
 def _fold_block_lines(lines: list[str]) -> str:
     paragraphs = []
     current_paragraph = []
     for line in lines:
-        if line == "":
-            if current_paragraph:
-                paragraphs.append(" ".join(current_paragraph))
-                current_paragraph = []
-            paragraphs.append("")
-        else:
+        if line != "":
             current_paragraph.append(line.strip())
+            continue
+        if current_paragraph:
+            paragraphs.append(" ".join(current_paragraph))
+            current_paragraph = []
+        paragraphs.append("")
     if current_paragraph:
         paragraphs.append(" ".join(current_paragraph))
     return "\n".join(paragraphs)
@@ -510,6 +478,7 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
                 self.assertIn("function escapeHtml(", html)
                 self.assertIn("function sanitizeHexColor(", html)
                 self.assertIn("function sanitizeCsvCell(", html)
+                self.assertIn("function sanitizeMdCell(", html)
                 self.assertIn("function exportTextArtifact(", html)
                 self.assertIn("\\u003c", html)
                 self.assertIn(".replace(/\\r\\n|\\r|\\n/g, ' ')", html)
@@ -543,19 +512,18 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
 
         # Verify sample dashboard accolades match examples/sample_meeting_transcript.txt verbatim.
         dashboard_html = (REPO_ROOT / "dashboard.html").read_text(encoding="utf-8")
-        acc_match = re.search(r"accolades:\s*\{[\s\S]*?\n      \}", dashboard_html)
+        acc_match = re.search(r"accolades:\s*\{[\s\S]*?quotes:\s*\[([\s\S]*?)\]", dashboard_html)
         self.assertIsNotNone(acc_match, "dashboard.html must populate sample accolades")
-        sample_quotes = re.findall(r'quote:\s*"([^"]+)"', acc_match.group(0))
+        sample_quotes = [
+            json.loads(raw_quote)
+            for raw_quote in re.findall(r'quote:\s*("(?:\\.|[^"\\])*")', acc_match.group(1))
+        ]
         self.assertEqual(len(sample_quotes), 2)
         sample_transcript = (REPO_ROOT / "examples" / "sample_meeting_transcript.txt").read_text(encoding="utf-8")
         for quote in sample_quotes:
             self.assertIn(quote, sample_transcript)
 
-    def test_headless_browser_dom_and_xss_neutralization(self):
-        chrome_bin = _find_chrome_bin()
-        if not chrome_bin:
-            self.skipTest("Headless Chromium binary not available")
-
+    def _inject_dashboard_probe(self, template_path: Path, data_var: str, payload: dict, probe_js: str) -> str:
         local_storage_blocker = (
             "<script>"
             "Object.defineProperty(window, 'localStorage', {"
@@ -564,9 +532,17 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
             "});"
             "</script>"
         )
+        html = template_path.read_text(encoding="utf-8").replace("</head>", f"{local_storage_blocker}\n</head>", 1)
+        injected, repl = re.subn(
+            rf"const {data_var} = \{{[\s\S]*?\n    \}};",
+            lambda _: f"const {data_var} = {_safe_inline_json(payload)};",
+            html,
+            count=1,
+        )
+        self.assertEqual(repl, 1, f"Failed to inject {data_var} into {template_path.name}")
+        return injected.replace("  </script>", f"{probe_js}\n  </script>", 1)
 
-        # 1. Adversarial Meeting Mode payload (XSS + </script> breakout + CSV/MD + export + focus + localStorage)
-        meeting_tpl = (REPO_ROOT / "templates" / "meeting_dashboard_template.html").read_text(encoding="utf-8")
+    def _build_adversarial_meeting_html(self) -> str:
         adversarial_meeting = {
             "mode": "meeting",
             "meetingTitle": "<img src=x onerror=\"document.body.dataset.pwned='1'\"></script><script>document.body.dataset.pwned='breakout'</script>",
@@ -602,64 +578,59 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
                 }
             ],
         }
-        meeting_script = (
-            f"const MEETING_DATA = {_safe_inline_json(adversarial_meeting)};\n"
-            "    window.addEventListener('DOMContentLoaded', () => {\n"
-            "      toggleTheme();\n"
-            "      document.body.setAttribute('data-theme-after-toggle', document.documentElement.getAttribute('data-theme') || '');\n"
-            "      document.body.setAttribute('data-csv-check', sanitizeCsvCell(MEETING_DATA.actionItems[0].description));\n"
-            "      document.body.setAttribute('data-csv-cr', sanitizeCsvCell('a\\rb'));\n"
-            "      document.body.setAttribute('data-md-esc', sanitizeMdCell('foo\\\\|bar\\rbaz'));\n"
-            "      const csvBtn = document.getElementById('btn-export-csv');\n"
-            "      exportActionItemsCSV(csvBtn);\n"
-            "      document.body.setAttribute('data-csv-export-status', csvBtn.getAttribute('data-export-status') || '');\n"
-            "      const mdBtn = document.getElementById('btn-export-md');\n"
-            "      exportActionItemsMarkdown(mdBtn);\n"
-            "      document.body.setAttribute('data-md-export-status', mdBtn.getAttribute('data-export-status') || '');\n"
-            "      switchMainTab('graph', document.getElementById('tab-btn-graph'));\n"
-            "      const topicNode = graphState.nodes.find(n => !n.isRoot);\n"
-            "      if (topicNode && topicNode.domG) {\n"
-            "        graphState.lastFocusedNodeEl = topicNode.domG;\n"
-            "        selectGraphNode(topicNode);\n"
-            "      }\n"
-            "      const graphSearch = document.getElementById('graph-search-input');\n"
-            "      graphSearch.focus();\n"
-            "      filterGraphNodes('Topic');\n"
-            "      filterGraphNodes('');\n"
-            "      document.body.setAttribute('data-active-after-clear', document.activeElement ? document.activeElement.id : '');\n"
-            "    });\n"
-            "    window.addEventListener('load', () => {\n"
-            "      const accBtn = document.getElementById('tab-btn-accolades');\n"
-            "      document.body.setAttribute('data-acc-hidden-default', String(accBtn.hidden));\n"
-            "      const discBtn = document.getElementById('tab-btn-discussion');\n"
-            "      discBtn.focus();\n"
-            "      discBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));\n"
-            "      document.body.setAttribute('data-tab-after-arrow', document.activeElement ? document.activeElement.id : '');\n"
-            "      renderAccolades({ targetName: 'Billy', quotes: [] });\n"
-            "      document.body.setAttribute('data-acc-empty-hidden', String(accBtn.hidden));\n"
-            "      document.body.setAttribute('data-acc-empty-text', document.getElementById('accolades-list').textContent.trim());\n"
-            "      renderAccolades({\n"
-            "        targetName: '<img src=x onerror=\"document.body.dataset.pwned=\\'a1\\'\">',\n"
-            "        quotes: [\n"
-            "          { speaker: '<script>document.body.dataset.pwned=\"a2\"\\u003c/script>', quote: '<svg onload=\"document.body.dataset.pwned=\\'a3\\'\"> Great job!' },\n"
-            "          { speaker: null, quote: 'Unattributed verbatim shout-out.' }\n"
-            "        ]\n"
-            "      });\n"
-            "      document.body.setAttribute('data-acc-populated-hidden', String(accBtn.hidden));\n"
-            "      document.body.setAttribute('data-acc-count', document.getElementById('accolades-count-text').textContent);\n"
-            "      document.body.setAttribute('data-acc-figcaptions', String(document.querySelectorAll('#accolades-list figcaption').length));\n"
-            "    });"
+        probe_js = textwrap.dedent(r"""
+            window.addEventListener('DOMContentLoaded', () => {
+              toggleTheme();
+              document.body.setAttribute('data-theme-after-toggle', document.documentElement.getAttribute('data-theme') || '');
+              document.body.setAttribute('data-csv-check', sanitizeCsvCell(MEETING_DATA.actionItems[0].description));
+              document.body.setAttribute('data-csv-cr', sanitizeCsvCell('a\rb'));
+              document.body.setAttribute('data-md-esc', sanitizeMdCell('foo\\|bar\rbaz'));
+              const csvBtn = document.getElementById('btn-export-csv');
+              exportActionItemsCSV(csvBtn);
+              document.body.setAttribute('data-csv-export-status', csvBtn.getAttribute('data-export-status') || '');
+              const mdBtn = document.getElementById('btn-export-md');
+              exportActionItemsMarkdown(mdBtn);
+              document.body.setAttribute('data-md-export-status', mdBtn.getAttribute('data-export-status') || '');
+              switchMainTab('graph', document.getElementById('tab-btn-graph'));
+              const topicNode = graphState.nodes.find(n => !n.isRoot);
+              if (topicNode && topicNode.domG) {
+                graphState.lastFocusedNodeEl = topicNode.domG;
+                selectGraphNode(topicNode);
+              }
+              const graphSearch = document.getElementById('graph-search-input');
+              graphSearch.focus();
+              filterGraphNodes('Topic');
+              filterGraphNodes('');
+              document.body.setAttribute('data-active-after-clear', document.activeElement ? document.activeElement.id : '');
+              const accBtn = document.getElementById('tab-btn-accolades');
+              document.body.setAttribute('data-acc-hidden-default', String(accBtn.hidden));
+              const discBtn = document.getElementById('tab-btn-discussion');
+              discBtn.focus();
+              discBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+              document.body.setAttribute('data-tab-after-arrow', document.activeElement ? document.activeElement.id : '');
+              renderAccolades({ targetName: 'Billy', quotes: [] });
+              document.body.setAttribute('data-acc-empty-hidden', String(accBtn.hidden));
+              document.body.setAttribute('data-acc-empty-text', document.getElementById('accolades-list').textContent.trim());
+              renderAccolades({
+                targetName: '<img src=x onerror="document.body.dataset.pwned=\'a1\'">',
+                quotes: [
+                  { speaker: '<script>document.body.dataset.pwned="a2"\u003c/script>', quote: '<svg onload="document.body.dataset.pwned=\'a3\'"> Great job!' },
+                  { speaker: null, quote: 'Unattributed verbatim shout-out.' }
+                ]
+              });
+              document.body.setAttribute('data-acc-populated-hidden', String(accBtn.hidden));
+              document.body.setAttribute('data-acc-count', document.getElementById('accolades-count-text').textContent);
+              document.body.setAttribute('data-acc-figcaptions', String(document.querySelectorAll('#accolades-list figcaption').length));
+            });
+        """)
+        return self._inject_dashboard_probe(
+            REPO_ROOT / "templates" / "meeting_dashboard_template.html",
+            "MEETING_DATA",
+            adversarial_meeting,
+            probe_js,
         )
-        injected_meeting, m_repl = re.subn(
-            r"const MEETING_DATA = \{[\s\S]*?\n    \};",
-            lambda _: meeting_script,
-            meeting_tpl.replace("</head>", f"{local_storage_blocker}\n</head>", 1),
-            count=1,
-        )
-        self.assertEqual(m_repl, 1, "Failed to inject MEETING_DATA into meeting template")
 
-        # 2. Adversarial Presentation Mode payload (XSS + </script> breakout + omitted seg.title + export + localStorage)
-        pres_tpl = (REPO_ROOT / "templates" / "presentation_dashboard_template.html").read_text(encoding="utf-8")
+    def _build_adversarial_presentation_html(self) -> str:
         adversarial_pres = {
             "mode": "presentation",
             "presentationTitle": "<img src=x onerror=\"document.body.dataset.pwned='p1'\"></script><script>document.body.dataset.pwned='p-breakout'</script>",
@@ -687,74 +658,144 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
             ],
             "relationships": [],
         }
-        pres_script = (
-            f"const PRESENTATION_DATA = {_safe_inline_json(adversarial_pres)};\n"
-            "    window.addEventListener('DOMContentLoaded', () => {\n"
-            "      toggleTheme();\n"
-            "      openInspector(PRESENTATION_DATA.segments[1], false);\n"
-            "      document.body.setAttribute('data-pres-untitled', document.getElementById('inspector-title').textContent);\n"
-            "      const mdBtn = document.getElementById('btn-export-md');\n"
-            "      exportChronologicalMarkdown(mdBtn);\n"
-            "      document.body.setAttribute('data-pres-export-status', mdBtn.getAttribute('data-export-status') || '');\n"
-            "    });"
+        probe_js = textwrap.dedent("""
+            window.addEventListener('DOMContentLoaded', () => {
+              toggleTheme();
+              openInspector(PRESENTATION_DATA.segments[1], false);
+              document.body.setAttribute('data-pres-untitled', document.getElementById('inspector-title').textContent);
+              const mdBtn = document.getElementById('btn-export-md');
+              exportChronologicalMarkdown(mdBtn);
+              document.body.setAttribute('data-pres-export-status', mdBtn.getAttribute('data-export-status') || '');
+            });
+        """)
+        return self._inject_dashboard_probe(
+            REPO_ROOT / "templates" / "presentation_dashboard_template.html",
+            "PRESENTATION_DATA",
+            adversarial_pres,
+            probe_js,
         )
-        injected_pres, p_repl = re.subn(
-            r"const PRESENTATION_DATA = \{[\s\S]*?\n    \};",
-            lambda _: pres_script,
-            pres_tpl.replace("</head>", f"{local_storage_blocker}\n</head>", 1),
-            count=1,
-        )
-        self.assertEqual(p_repl, 1, "Failed to inject PRESENTATION_DATA into presentation template")
 
-        # 3. Sample Meeting Dashboard interactive probe (SVG viewBox fit + heatmap cross-filter)
+    @staticmethod
+    def _build_sample_probe_html() -> str:
         sample_meeting_html = (REPO_ROOT / "dashboard.html").read_text(encoding="utf-8")
-        sample_probe = (
-            "    window.addEventListener('DOMContentLoaded', () => {\n"
-            "      const svg = document.querySelector('#benchmark-chart-container svg');\n"
-            "      const texts = svg ? Array.from(svg.querySelectorAll('text')) : [];\n"
-            "      const maxRight = texts.reduce((acc, el) => {\n"
-            "        const box = el.getBBox();\n"
-            "        return Math.max(acc, box.x + box.width);\n"
-            "      }, 0);\n"
-            "      document.body.setAttribute('data-svg-max-right', String(Math.ceil(maxRight)));\n"
-            "      document.getElementById('action-search-input').value = 'Terraform';\n"
-            "      inspectFromMatrix('Elena Rostova');\n"
-            "      document.body.setAttribute('data-elena-select', document.getElementById('action-owner-select').value);\n"
-            "      document.body.setAttribute('data-elena-search', document.getElementById('action-search-input').value);\n"
-            "      document.body.setAttribute('data-elena-count', document.getElementById('action-count-text').textContent);\n"
-            "      document.getElementById('action-search-input').value = 'Terraform';\n"
-            "      inspectFromMatrix('Sarah Lin');\n"
-            "      document.body.setAttribute('data-sarah-select', document.getElementById('action-owner-select').value);\n"
-            "      document.body.setAttribute('data-sarah-count', document.getElementById('action-count-text').textContent);\n"
-            "      const accBtn = document.getElementById('tab-btn-accolades');\n"
-            "      switchMainTab('accolades', accBtn);\n"
-            "      document.body.setAttribute('data-sample-acc-hidden', String(accBtn.hidden));\n"
-            "      document.body.setAttribute('data-sample-acc-active', String(document.getElementById('tab-accolades').classList.contains('active')));\n"
-            "      document.body.setAttribute('data-sample-acc-heading', document.getElementById('accolades-heading').textContent);\n"
-            "      document.body.setAttribute('data-sample-acc-count', document.getElementById('accolades-count-text').textContent);\n"
-            "      document.body.setAttribute('data-sample-acc-text', document.getElementById('accolades-list').textContent);\n"
-            "    });\n"
-            "  </script>"
-        )
-        probed_sample = sample_meeting_html.replace("  </script>", sample_probe, 1)
+        sample_probe = textwrap.dedent("""
+            window.addEventListener('DOMContentLoaded', () => {
+              const svg = document.querySelector('#benchmark-chart-container svg');
+              const texts = svg ? Array.from(svg.querySelectorAll('text')) : [];
+              const maxRight = texts.reduce((acc, el) => {
+                const box = el.getBBox();
+                return Math.max(acc, box.x + box.width);
+              }, 0);
+              document.body.setAttribute('data-svg-max-right', String(Math.ceil(maxRight)));
+              document.getElementById('action-search-input').value = 'Terraform';
+              inspectFromMatrix('Elena Rostova');
+              document.body.setAttribute('data-elena-select', document.getElementById('action-owner-select').value);
+              document.body.setAttribute('data-elena-search', document.getElementById('action-search-input').value);
+              document.body.setAttribute('data-elena-count', document.getElementById('action-count-text').textContent);
+              document.getElementById('action-search-input').value = 'Terraform';
+              inspectFromMatrix('Sarah Lin');
+              document.body.setAttribute('data-sarah-select', document.getElementById('action-owner-select').value);
+              document.body.setAttribute('data-sarah-count', document.getElementById('action-count-text').textContent);
+              const accBtn = document.getElementById('tab-btn-accolades');
+              switchMainTab('accolades', accBtn);
+              document.body.setAttribute('data-sample-acc-hidden', String(accBtn.hidden));
+              document.body.setAttribute('data-sample-acc-active', String(document.getElementById('tab-accolades').classList.contains('active')));
+              document.body.setAttribute('data-sample-acc-heading', document.getElementById('accolades-heading').textContent);
+              document.body.setAttribute('data-sample-acc-count', document.getElementById('accolades-count-text').textContent);
+              document.body.setAttribute('data-sample-acc-text', document.getElementById('accolades-list').textContent);
+            });
+        """)
+        return sample_meeting_html.replace("  </script>", f"{sample_probe}\n  </script>", 1)
+
+    def _assert_meeting_xss_and_accolades(self, meeting_dom: str):
+        rendered_meeting = _strip_script_blocks(meeting_dom)
+        collector = _collect_body_attrs(meeting_dom)
+        attrs = collector.body_attrs
+
+        self.assertNotIn("data-pwned", attrs)
+        self.assertNotIn("iframe", collector.non_script_tags)
+        self.assertNotIn("javascript:alert(1)", rendered_meeting)
+        self.assertIn("&lt;svg onload=", rendered_meeting)
+        self.assertEqual(attrs.get("data-theme-after-toggle"), "light")
+        self.assertEqual(attrs.get("data-csv-check"), "\"'=CMD|' /C calc'!A0\"")
+        self.assertEqual(attrs.get("data-csv-cr"), '"a b"')
+        self.assertEqual(attrs.get("data-md-esc"), "foo\\\\\\|bar baz")
+        self.assertIn("Downloaded", attrs.get("data-csv-export-status", ""))
+        self.assertIn("Downloaded", attrs.get("data-md-export-status", ""))
+        self.assertEqual(attrs.get("data-active-after-clear"), "graph-search-input")
+        self.assertEqual(attrs.get("data-acc-hidden-default"), "true")
+        self.assertEqual(attrs.get("data-tab-after-arrow"), "tab-btn-overview")
+        self.assertEqual(attrs.get("data-acc-empty-hidden"), "false")
+        self.assertEqual(attrs.get("data-acc-empty-text"), "There are no accolades for Billy.")
+        self.assertEqual(attrs.get("data-acc-populated-hidden"), "false")
+        self.assertEqual(attrs.get("data-acc-count"), "2 quotes")
+        self.assertEqual(attrs.get("data-acc-figcaptions"), "1")
+        self.assertIn("Unattributed verbatim shout-out.", rendered_meeting)
+
+    def _assert_presentation_xss(self, pres_dom: str):
+        rendered_pres = _strip_script_blocks(pres_dom)
+        collector = _collect_body_attrs(pres_dom)
+        attrs = collector.body_attrs
+
+        self.assertNotIn("data-pwned", attrs)
+        self.assertNotIn("iframe", collector.non_script_tags)
+        self.assertNotIn("javascript:alert(1)", rendered_pres)
+        self.assertEqual(attrs.get("data-pres-untitled"), "#2 - Segment Detail")
+        self.assertIn("Downloaded", attrs.get("data-pres-export-status", ""))
+
+    def _assert_sample_dashboard_interactions(self, sample_dom: str):
+        attrs = _collect_body_attrs(sample_dom).body_attrs
+        self.assertLessEqual(int(attrs.get("data-svg-max-right", "9999")), 660)
+        self.assertEqual(attrs.get("data-elena-select"), "all")
+        self.assertEqual(attrs.get("data-elena-search"), "")
+        self.assertIn("6 / 6", attrs.get("data-elena-count", ""))
+        self.assertEqual(attrs.get("data-sarah-select"), "Sarah Lin")
+        self.assertIn("1 / 6", attrs.get("data-sarah-count", ""))
+        self.assertEqual(attrs.get("data-sample-acc-hidden"), "false")
+        self.assertEqual(attrs.get("data-sample-acc-active"), "true")
+        self.assertEqual(attrs.get("data-sample-acc-heading"), "Accolades for Marcus Vance")
+        self.assertEqual(attrs.get("data-sample-acc-count"), "2 quotes")
+        sample_acc_text = attrs.get("data-sample-acc-text", "")
+        self.assertIn("Marcus, great work pulling together those pilot benchmarks and the cost comparison so thoroughly.", sample_acc_text)
+        self.assertIn("Huge kudos to Marcus for putting in the extra effort to benchmark all three microservice languages before recommending a switch.", sample_acc_text)
+
+    def test_headless_browser_dom_and_xss_neutralization(self):
+        chrome_bin = _find_chrome_bin()
+        if not chrome_bin:
+            self.skipTest("Headless Chromium binary not available")
 
         with tempfile.TemporaryDirectory() as tmpdir:
             meeting_path = Path(tmpdir) / "adversarial_meeting.html"
-            meeting_path.write_text(injected_meeting, encoding="utf-8")
+            meeting_path.write_text(self._build_adversarial_meeting_html(), encoding="utf-8")
             pres_path = Path(tmpdir) / "adversarial_pres.html"
-            pres_path.write_text(injected_pres, encoding="utf-8")
+            pres_path.write_text(self._build_adversarial_presentation_html(), encoding="utf-8")
             sample_probe_path = Path(tmpdir) / "sample_probe.html"
-            sample_probe_path.write_text(probed_sample, encoding="utf-8")
+            sample_probe_path.write_text(self._build_sample_probe_html(), encoding="utf-8")
 
             targets = {rel: REPO_ROOT / rel for rel in self.HTML_FILES}
             targets["__adversarial_meeting__"] = meeting_path
             targets["__adversarial_pres__"] = pres_path
             targets["__sample_probe__"] = sample_probe_path
 
-            max_workers = min(len(targets), os.cpu_count() or 4)
+            # Deduplicate Chromium launches across byte-identical dashboards (e.g. dashboard.html & sample copy).
+            unique_targets = {}
+            alias_to_canonical = {}
+            seen_bytes = {}
+            for key, path in targets.items():
+                raw_bytes = path.read_bytes()
+                canonical = seen_bytes.get(raw_bytes)
+                if canonical is not None:
+                    alias_to_canonical[key] = canonical
+                else:
+                    seen_bytes[raw_bytes] = key
+                    unique_targets[key] = path
+
+            max_workers = min(len(unique_targets), os.cpu_count() or 4)
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                futures = {key: pool.submit(_dump_dom, chrome_bin, path) for key, path in targets.items()}
+                futures = {key: pool.submit(_dump_dom, chrome_bin, path) for key, path in unique_targets.items()}
                 doms = {key: fut.result() for key, fut in futures.items()}
+            for alias, canonical in alias_to_canonical.items():
+                doms[alias] = doms[canonical]
 
         # 1. Verify all 5 dashboards execute JS and render live SVG nodes outside <script>
         for rel in self.HTML_FILES:
@@ -764,60 +805,10 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
                 self.assertIn('id="graph-nodes-layer"', rendered_dom)
                 self.assertIn('class="node-group"', rendered_dom)
 
-        # 2. Verify Meeting Mode XSS, localStorage resilience, CSV/MD sanitizers, file:// export, and focus retention
-        meeting_dom = doms["__adversarial_meeting__"]
-        rendered_meeting = _strip_script_blocks(meeting_dom)
-        m_collector = _BodyAttrCollector()
-        m_collector.feed(meeting_dom)
-
-        self.assertNotIn("data-pwned", m_collector.body_attrs)
-        self.assertNotIn("iframe", m_collector.non_script_tags)
-        self.assertNotIn("javascript:alert(1)", rendered_meeting)
-        self.assertIn("&lt;svg onload=", rendered_meeting)
-        self.assertEqual(m_collector.body_attrs.get("data-theme-after-toggle"), "light")
-        self.assertEqual(m_collector.body_attrs.get("data-csv-check"), "\"'=CMD|' /C calc'!A0\"")
-        self.assertEqual(m_collector.body_attrs.get("data-csv-cr"), '"a b"')
-        self.assertEqual(m_collector.body_attrs.get("data-md-esc"), "foo\\\\\\|bar baz")
-        self.assertIn("Downloaded", m_collector.body_attrs.get("data-csv-export-status", ""))
-        self.assertIn("Downloaded", m_collector.body_attrs.get("data-md-export-status", ""))
-        self.assertEqual(m_collector.body_attrs.get("data-active-after-clear"), "graph-search-input")
-        self.assertEqual(m_collector.body_attrs.get("data-acc-hidden-default"), "true")
-        self.assertEqual(m_collector.body_attrs.get("data-tab-after-arrow"), "tab-btn-overview")
-        self.assertEqual(m_collector.body_attrs.get("data-acc-empty-hidden"), "false")
-        self.assertEqual(m_collector.body_attrs.get("data-acc-empty-text"), "There are no accolades for Billy.")
-        self.assertEqual(m_collector.body_attrs.get("data-acc-populated-hidden"), "false")
-        self.assertEqual(m_collector.body_attrs.get("data-acc-count"), "2 quotes")
-        self.assertEqual(m_collector.body_attrs.get("data-acc-figcaptions"), "1")
-        self.assertIn("Unattributed verbatim shout-out.", rendered_meeting)
-
-        # 3. Verify Presentation Mode XSS, localStorage resilience, omitted title fallback, and file:// export
-        pres_dom = doms["__adversarial_pres__"]
-        rendered_pres = _strip_script_blocks(pres_dom)
-        p_collector = _BodyAttrCollector()
-        p_collector.feed(pres_dom)
-
-        self.assertNotIn("data-pwned", p_collector.body_attrs)
-        self.assertNotIn("iframe", p_collector.non_script_tags)
-        self.assertNotIn("javascript:alert(1)", rendered_pres)
-        self.assertEqual(p_collector.body_attrs.get("data-pres-untitled"), "#2 - Segment Detail")
-        self.assertIn("Downloaded", p_collector.body_attrs.get("data-pres-export-status", ""))
-
-        # 4. Verify sample dashboard SVG viewBox fit and heatmap cross-filtering
-        s_collector = _BodyAttrCollector()
-        s_collector.feed(doms["__sample_probe__"])
-        self.assertLessEqual(int(s_collector.body_attrs.get("data-svg-max-right", "9999")), 660)
-        self.assertEqual(s_collector.body_attrs.get("data-elena-select"), "all")
-        self.assertEqual(s_collector.body_attrs.get("data-elena-search"), "")
-        self.assertIn("6 / 6", s_collector.body_attrs.get("data-elena-count", ""))
-        self.assertEqual(s_collector.body_attrs.get("data-sarah-select"), "Sarah Lin")
-        self.assertIn("1 / 6", s_collector.body_attrs.get("data-sarah-count", ""))
-        self.assertEqual(s_collector.body_attrs.get("data-sample-acc-hidden"), "false")
-        self.assertEqual(s_collector.body_attrs.get("data-sample-acc-active"), "true")
-        self.assertEqual(s_collector.body_attrs.get("data-sample-acc-heading"), "Accolades for Marcus Vance")
-        self.assertEqual(s_collector.body_attrs.get("data-sample-acc-count"), "2 quotes")
-        sample_acc_text = s_collector.body_attrs.get("data-sample-acc-text", "")
-        self.assertIn("Marcus, great work pulling together those pilot benchmarks and the cost comparison so thoroughly.", sample_acc_text)
-        self.assertIn("Huge kudos to Marcus for putting in the extra effort to benchmark all three microservice languages before recommending a switch.", sample_acc_text)
+        # 2-4. Verify adversarial Meeting/Presentation XSS & sample dashboard interactions
+        self._assert_meeting_xss_and_accolades(doms["__adversarial_meeting__"])
+        self._assert_presentation_xss(doms["__adversarial_pres__"])
+        self._assert_sample_dashboard_interactions(doms["__sample_probe__"])
 
 
 if __name__ == "__main__":

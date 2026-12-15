@@ -28,7 +28,6 @@
       --viz-indigo-text: #818CF8;
       --viz-emerald-text: #34D399;
       --viz-rose-text: #FB7185;
-      --viz-active-bg: #0F766E;
 
       --radius-sm: 6px;
       --radius-md: 8px;
@@ -572,8 +571,8 @@
         </div>
 
         <div class="graph-controls">
-          <button type="button" class="ctrl-btn" onclick="graphZoomIn()" title="Zoom In" aria-label="Zoom In">+</button>
-          <button type="button" class="ctrl-btn" onclick="graphZoomOut()" title="Zoom Out" aria-label="Zoom Out">-</button>
+          <button type="button" class="ctrl-btn" onclick="zoomGraphAt(1.2)" title="Zoom In" aria-label="Zoom In">+</button>
+          <button type="button" class="ctrl-btn" onclick="zoomGraphAt(0.82)" title="Zoom Out" aria-label="Zoom Out">-</button>
           <button type="button" class="ctrl-btn" onclick="graphResetZoom()" title="Reset View" aria-label="Reset View">Reset</button>
         </div>
 
@@ -651,6 +650,7 @@
     const GRAPH_PHYSICS = {
       MIN_ZOOM: 0.4,
       MAX_ZOOM: 2.75,
+      DRAG_THRESHOLD_PX: 3,
       PADDING: 28,
       REPULSE_RANGE_SQ: 620 * 620,
       REPULSE_STRENGTH: -18000,
@@ -725,7 +725,7 @@
       if (!tablist || tablist.dataset.keyBound === 'true') return;
       tablist.dataset.keyBound = 'true';
       tablist.addEventListener('keydown', (e) => {
-        const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
+        const tabs = Array.from(tablist.querySelectorAll('[role="tab"]:not([hidden])'));
         const idx = tabs.indexOf(document.activeElement);
         if (idx === -1) return;
 
@@ -773,9 +773,7 @@
       document.getElementById('tab-' + tabKey).classList.add('active');
 
       if (tabKey === 'graph') {
-        if (!graphState.isRendered) {
-          renderRelationshipNodeMap(PRESENTATION_DATA.segments || [], PRESENTATION_DATA.relationships || []);
-        } else if (graphState.ticksRemaining > 0) {
+        if (graphState.ticksRemaining > 0) {
           wakeLayoutCalculation(graphState.ticksRemaining);
         }
       } else {
@@ -805,8 +803,7 @@
       ticksRemaining: 0,
       cx: 420,
       cy: 300,
-      isInitialized: false,
-      isRendered: false
+      isInitialized: false
     };
 
     function updateGraphViewportTransform() {
@@ -823,23 +820,20 @@
     }
 
     function zoomGraphAt(factor, pivotX, pivotY) {
-      const svg = document.getElementById('graph-svg');
-      const px = pivotX ?? (svg ? svg.clientWidth || 840 : 840) / 2;
-      const py = pivotY ?? (svg ? svg.clientHeight || 600 : 600) / 2;
       const newZoom = Math.min(GRAPH_PHYSICS.MAX_ZOOM, Math.max(GRAPH_PHYSICS.MIN_ZOOM, graphState.zoom * factor));
+      if (newZoom === graphState.zoom) return;
+      let px = pivotX;
+      let py = pivotY;
+      if (px == null || py == null) {
+        const svg = document.getElementById('graph-svg');
+        px = px ?? (svg ? svg.clientWidth || 840 : 840) / 2;
+        py = py ?? (svg ? svg.clientHeight || 600 : 600) / 2;
+      }
       const ratio = newZoom / graphState.zoom;
       graphState.panX = px - (px - graphState.panX) * ratio;
       graphState.panY = py - (py - graphState.panY) * ratio;
       graphState.zoom = newZoom;
       updateGraphViewportTransform();
-    }
-
-    function graphZoomIn() {
-      zoomGraphAt(1.2);
-    }
-
-    function graphZoomOut() {
-      zoomGraphAt(0.82);
     }
 
     function graphResetZoom() {
@@ -950,22 +944,68 @@
           <circle cx="0" cy="0" r="${node.r}" fill="#0F766E" stroke="var(--text-primary)" stroke-width="2"/>
           <text x="0" y="3" text-anchor="middle" fill="#FFFFFF" font-family="ui-monospace, monospace" font-size="10" font-weight="600">CORE THEME</text>
         `;
-      } else {
-        const words = String(node.shortTitle || '').split(' ');
-        const splitIdx = Math.ceil(words.length / 2);
-        const line1 = escapeHtml(words.slice(0, splitIdx).join(' '));
-        const line2 = escapeHtml(words.slice(splitIdx).join(' '));
-        const safeColor = sanitizeHexColor(node.color, '#0D9488');
-        const safeTextCol = resolveTextAccentColor(safeColor);
-        nodeG.innerHTML = `
-          <circle cx="0" cy="0" r="${node.r}" fill="var(--bg-surface)" stroke="${safeColor}" stroke-width="2.5"/>
-          <circle cx="0" cy="0" r="${node.r - 5}" fill="${hexToRgba(safeColor, 0.1)}" stroke="none"/>
-          <text x="0" y="-14" text-anchor="middle" fill="${safeTextCol}" font-family="ui-monospace, monospace" font-size="9.5" font-weight="600">#${escapeHtml(node.order)}</text>
-          <text x="0" y="${line2 ? 0 : 4}" text-anchor="middle" fill="var(--text-primary)" font-family="system-ui, sans-serif" font-size="10" font-weight="600">${line1}</text>
-          ${line2 ? `<text x="0" y="13" text-anchor="middle" fill="var(--text-secondary)" font-family="system-ui, sans-serif" font-size="9" font-weight="500">${line2}</text>` : ''}
-        `;
+        return nodeG;
       }
+
+      const words = String(node.shortTitle || '').split(' ');
+      const splitIdx = Math.ceil(words.length / 2);
+      const line1 = escapeHtml(words.slice(0, splitIdx).join(' '));
+      const line2 = escapeHtml(words.slice(splitIdx).join(' '));
+      const safeColor = sanitizeHexColor(node.color, '#0D9488');
+      const safeTextCol = resolveTextAccentColor(safeColor);
+      nodeG.innerHTML = `
+        <circle cx="0" cy="0" r="${node.r}" fill="var(--bg-surface)" stroke="${safeColor}" stroke-width="2.5"/>
+        <circle cx="0" cy="0" r="${node.r - 5}" fill="${hexToRgba(safeColor, 0.1)}" stroke="none"/>
+        <text x="0" y="-14" text-anchor="middle" fill="${safeTextCol}" font-family="ui-monospace, monospace" font-size="9.5" font-weight="600">#${escapeHtml(node.order)}</text>
+        <text x="0" y="${line2 ? 0 : 4}" text-anchor="middle" fill="var(--text-primary)" font-family="system-ui, sans-serif" font-size="10" font-weight="600">${line1}</text>
+        ${line2 ? `<text x="0" y="13" text-anchor="middle" fill="var(--text-secondary)" font-family="system-ui, sans-serif" font-size="9" font-weight="500">${line2}</text>` : ''}
+      `;
       return nodeG;
+    }
+
+    function createGraphLinkElement(link) {
+      if (link.isRadial) {
+        const line = svgEl('line', {
+          stroke: hexToRgba(link.color, 0.35),
+          'stroke-width': '1.5',
+          'stroke-dasharray': '4 4'
+        });
+        link.domLine = line;
+        return line;
+      }
+
+      const edgeG = svgEl('g', { class: 'edge-group' });
+      const line = svgEl('line', {
+        stroke: hexToRgba(link.color, 0.55),
+        'stroke-width': '2',
+        'marker-end': `url(#arrow-${link.paletteIdx})`
+      });
+      edgeG.appendChild(line);
+
+      if (link.label) {
+        link.domRect = svgEl('rect', {
+          width: GRAPH_PHYSICS.EDGE_LABEL_WIDTH,
+          height: GRAPH_PHYSICS.EDGE_LABEL_HEIGHT,
+          rx: 4,
+          fill: 'var(--bg-surface)',
+          stroke: hexToRgba(link.color, 0.6),
+          'stroke-width': '1'
+        });
+        edgeG.appendChild(link.domRect);
+
+        link.domText = svgEl('text', {
+          'text-anchor': 'middle',
+          fill: resolveTextAccentColor(link.color),
+          'font-family': 'ui-monospace, monospace',
+          'font-size': '9',
+          'font-weight': '600'
+        }, link.label);
+        edgeG.appendChild(link.domText);
+      }
+
+      link.domG = edgeG;
+      link.domLine = line;
+      return edgeG;
     }
 
     function renderRelationshipNodeMap(segments, relationships) {
@@ -1014,53 +1054,8 @@
       const nodesFrag = document.createDocumentFragment();
 
       links.forEach(link => {
-        if (link.isRadial) {
-          const line = svgEl('line', {
-            stroke: hexToRgba(link.color, 0.35),
-            'stroke-width': '1.5',
-            'stroke-dasharray': '4 4'
-          });
-          linksFrag.appendChild(line);
-          link.domLine = line;
-          return;
-        }
-
-        const edgeG = svgEl('g', { class: 'edge-group' });
-        const line = svgEl('line', {
-          stroke: hexToRgba(link.color, 0.55),
-          'stroke-width': '2',
-          'marker-end': `url(#arrow-${link.paletteIdx})`
-        });
-        edgeG.appendChild(line);
-
-        let labelBgRect = null;
-        let labelTextEl = null;
-        if (link.label) {
-          labelBgRect = svgEl('rect', {
-            width: GRAPH_PHYSICS.EDGE_LABEL_WIDTH,
-            height: GRAPH_PHYSICS.EDGE_LABEL_HEIGHT,
-            rx: 4,
-            fill: 'var(--bg-surface)',
-            stroke: hexToRgba(link.color, 0.6),
-            'stroke-width': '1'
-          });
-          edgeG.appendChild(labelBgRect);
-
-          labelTextEl = svgEl('text', {
-            'text-anchor': 'middle',
-            fill: resolveTextAccentColor(link.color),
-            'font-family': 'ui-monospace, monospace',
-            'font-size': '9',
-            'font-weight': '600'
-          }, link.label);
-          edgeG.appendChild(labelTextEl);
-        }
-
-        edgesFrag.appendChild(edgeG);
-        link.domG = edgeG;
-        link.domLine = line;
-        link.domRect = labelBgRect;
-        link.domText = labelTextEl;
+        const el = createGraphLinkElement(link);
+        (link.isRadial ? linksFrag : edgesFrag).appendChild(el);
       });
 
       nodes.forEach(node => {
@@ -1078,7 +1073,6 @@
         graphState.isInitialized = true;
       }
 
-      graphState.isRendered = true;
       updateGraphViewportTransform();
       syncGraphDom();
       wakeLayoutCalculation(120);
@@ -1134,8 +1128,15 @@
 
       svg.addEventListener('wheel', (e) => {
         e.preventDefault();
+        const zoomingIn = e.deltaY < 0;
+        if (
+          (zoomingIn && graphState.zoom >= GRAPH_PHYSICS.MAX_ZOOM) ||
+          (!zoomingIn && graphState.zoom <= GRAPH_PHYSICS.MIN_ZOOM)
+        ) {
+          return;
+        }
         const rect = svg.getBoundingClientRect();
-        zoomGraphAt(e.deltaY < 0 ? 1.12 : 0.89, e.clientX - rect.left, e.clientY - rect.top);
+        zoomGraphAt(zoomingIn ? 1.12 : 0.89, e.clientX - rect.left, e.clientY - rect.top);
       }, { passive: false });
 
       svg.addEventListener('mousedown', (e) => {
@@ -1152,18 +1153,22 @@
           graphState.panX = e.clientX - graphState.panStartX;
           graphState.panY = e.clientY - graphState.panStartY;
           updateGraphViewportTransform();
-        } else if (graphState.draggedNode) {
-          if (Math.abs(e.clientX - graphState.dragStartX) > 3 || Math.abs(e.clientY - graphState.dragStartY) > 3) {
-            graphState.hasDraggedMoved = true;
-          }
-          const rect = graphState.svgRect || svg.getBoundingClientRect();
-          graphState.draggedNode.x = (e.clientX - rect.left - graphState.panX) / graphState.zoom;
-          graphState.draggedNode.y = (e.clientY - rect.top - graphState.panY) / graphState.zoom;
-          graphState.draggedNode.vx = 0;
-          graphState.draggedNode.vy = 0;
-          graphState.dragMovedThisFrame = true;
-          wakeLayoutCalculation(40);
+          return;
         }
+        if (!graphState.draggedNode) return;
+        if (
+          Math.abs(e.clientX - graphState.dragStartX) > GRAPH_PHYSICS.DRAG_THRESHOLD_PX ||
+          Math.abs(e.clientY - graphState.dragStartY) > GRAPH_PHYSICS.DRAG_THRESHOLD_PX
+        ) {
+          graphState.hasDraggedMoved = true;
+        }
+        const rect = graphState.svgRect || svg.getBoundingClientRect();
+        graphState.draggedNode.x = (e.clientX - rect.left - graphState.panX) / graphState.zoom;
+        graphState.draggedNode.y = (e.clientY - rect.top - graphState.panY) / graphState.zoom;
+        graphState.draggedNode.vx = 0;
+        graphState.draggedNode.vy = 0;
+        graphState.dragMovedThisFrame = true;
+        wakeLayoutCalculation(40);
       });
 
       window.addEventListener('mouseup', () => {
@@ -1177,6 +1182,24 @@
           graphState.dragMovedThisFrame = false;
         }
       });
+    }
+
+    function separateOverlappingNodes(n1, n2, nx, ny, overlap, draggedNode) {
+      if (n1 === draggedNode) {
+        n2.x += nx * overlap;
+        n2.y += ny * overlap;
+        return;
+      }
+      if (n2 === draggedNode) {
+        n1.x -= nx * overlap;
+        n1.y -= ny * overlap;
+        return;
+      }
+      const half = overlap * 0.5;
+      n1.x -= nx * half;
+      n1.y -= ny * half;
+      n2.x += nx * half;
+      n2.y += ny * half;
     }
 
     function applyNodeRepulsion(nodes, draggedNode) {
@@ -1197,20 +1220,7 @@
           const ny = dy / dist;
 
           if (dist < minDist) {
-            const overlap = minDist - dist;
-            if (n1 === draggedNode) {
-              n2.x += nx * overlap;
-              n2.y += ny * overlap;
-            } else if (n2 === draggedNode) {
-              n1.x -= nx * overlap;
-              n1.y -= ny * overlap;
-            } else {
-              const half = overlap * 0.5;
-              n1.x -= nx * half;
-              n1.y -= ny * half;
-              n2.x += nx * half;
-              n2.y += ny * half;
-            }
+            separateOverlappingNodes(n1, n2, nx, ny, minDist - dist, draggedNode);
           }
 
           if (distSq < GRAPH_PHYSICS.REPULSE_RANGE_SQ) {
@@ -1265,14 +1275,13 @@
 
       for (let i = 0; i < graphState.links.length; i++) {
         const link = graphState.links[i];
-        if (link.isRadial && link.domLine) {
+        if (link.isRadial) {
           link.domLine.setAttribute('x1', link.from.x);
           link.domLine.setAttribute('y1', link.from.y);
           link.domLine.setAttribute('x2', link.to.x);
           link.domLine.setAttribute('y2', link.to.y);
           continue;
         }
-        if (link.isRadial || !link.domG) continue;
 
         const dx = link.to.x - link.from.x;
         const dy = link.to.y - link.from.y;
@@ -1301,9 +1310,7 @@
 
       for (let i = 0; i < graphState.nodes.length; i++) {
         const node = graphState.nodes[i];
-        if (node.domG) {
-          node.domG.setAttribute('transform', `translate(${node.x}, ${node.y})`);
-        }
+        node.domG.setAttribute('transform', `translate(${node.x}, ${node.y})`);
       }
     }
 
@@ -1342,7 +1349,7 @@
       });
 
       graphState.nodes.forEach(n => {
-        if (n.domG) n.domG.classList.toggle('dimmed', !connectedNodeIds.has(n.id));
+        n.domG.classList.toggle('dimmed', !connectedNodeIds.has(n.id));
       });
       graphState.links.forEach(l => {
         if (l.domG) l.domG.classList.toggle('dimmed', l.from.id !== node.id && l.to.id !== node.id);
@@ -1372,13 +1379,13 @@
         graphState.lastFocusedNodeEl.focus();
         graphState.lastFocusedNodeEl = null;
       }
-      graphState.nodes.forEach(n => n.domG && n.domG.classList.remove('dimmed'));
+      graphState.nodes.forEach(n => n.domG.classList.remove('dimmed'));
       graphState.links.forEach(l => l.domG && l.domG.classList.remove('dimmed'));
     }
 
     function filterGraphNodes(query) {
-      const q = (query || '').toLowerCase().trim();
-      if (!q) {
+      const normalizedQuery = (query || '').toLowerCase().trim();
+      if (!normalizedQuery) {
         closeInspector(false);
         return;
       }
@@ -1387,16 +1394,16 @@
       let firstMatch = null;
       graphState.nodes.forEach(n => {
         const matches = !n.isRoot && (
-          (n.title || '').toLowerCase().includes(q) ||
-          (n.shortTitle || '').toLowerCase().includes(q) ||
-          (n.segData.summary || '').toLowerCase().includes(q) ||
-          (n.segData.visualsAndMetrics || '').toLowerCase().includes(q)
+          (n.title || '').toLowerCase().includes(normalizedQuery) ||
+          (n.shortTitle || '').toLowerCase().includes(normalizedQuery) ||
+          (n.segData.summary || '').toLowerCase().includes(normalizedQuery) ||
+          (n.segData.visualsAndMetrics || '').toLowerCase().includes(normalizedQuery)
         );
         if (matches) {
           matchedIds.add(n.id);
           if (!firstMatch) firstMatch = n;
         }
-        if (n.domG) n.domG.classList.toggle('dimmed', !matches);
+        n.domG.classList.toggle('dimmed', !matches);
       });
 
       graphState.links.forEach(l => {
@@ -1413,27 +1420,27 @@
     function renderChronologicalWalkthrough(segments) {
       const container = document.getElementById('segments-accordion-list');
       if (!container) return;
-      container.innerHTML = segments.map((s, idx) => {
-        const accentText = resolveTextAccentColor(s.color || PALETTE[idx % PALETTE.length]);
-        const badgeNum = String(s.order || (idx + 1)).padStart(2, '0');
+      container.innerHTML = segments.map((segment, idx) => {
+        const accentText = resolveTextAccentColor(segment.color || PALETTE[idx % PALETTE.length]);
+        const badgeNum = String(segment.order || (idx + 1)).padStart(2, '0');
         return `
         <div class="record-item">
           <button type="button" class="record-header" id="seg-btn-${idx}" aria-expanded="true" aria-controls="segment-body-${idx}" onclick="toggleSegment(${idx})">
-            <span><span style="font-family: var(--font-mono); color: ${accentText}; margin-right: 0.6rem;">#${escapeHtml(badgeNum)}</span>${escapeHtml(s.title)}</span>
+            <span><span style="font-family: var(--font-mono); color: ${accentText}; margin-right: 0.6rem;">#${escapeHtml(badgeNum)}</span>${escapeHtml(segment.title)}</span>
             <span class="record-toggle-indicator" id="seg-ind-${idx}">[OPEN]</span>
           </button>
           <div class="record-body open" id="segment-body-${idx}" role="region" aria-labelledby="seg-btn-${idx}">
             <div class="record-field">
-              <span class="record-field-label">What Was Presented &amp; Said (${escapeHtml(s.presenter || 'Presenter')})</span>
-              <p class="record-field-text">${escapeHtml(s.summary || '')}</p>
+              <span class="record-field-label">What Was Presented &amp; Said (${escapeHtml(segment.presenter || 'Presenter')})</span>
+              <p class="record-field-text">${escapeHtml(segment.summary)}</p>
             </div>
             <div class="record-field">
               <span class="record-field-label">Slide Visuals, Demos &amp; Metrics Cited</span>
-              <p class="record-field-text">${escapeHtml(s.visualsAndMetrics || '')}</p>
+              <p class="record-field-text">${escapeHtml(segment.visualsAndMetrics)}</p>
             </div>
             <div class="record-field" style="grid-column: 1 / -1;">
               <span class="record-field-label" style="color: var(--viz-emerald-text);">Stated Key Takeaway</span>
-              <p class="record-field-text" style="color: var(--text-primary); font-weight: 500;">${escapeHtml(s.takeaway || '')}</p>
+              <p class="record-field-text" style="color: var(--text-primary); font-weight: 500;">${escapeHtml(segment.takeaway)}</p>
             </div>
           </div>
         </div>
@@ -1473,8 +1480,7 @@
       }, 2000);
     }
 
-    function exportTextArtifact(text, filename, mimeType, triggerBtn) {
-      let downloaded = false;
+    function triggerBlobDownload(text, filename, mimeType) {
       try {
         const blob = new Blob([text], { type: mimeType });
         const url = URL.createObjectURL(blob);
@@ -1485,11 +1491,14 @@
         a.click();
         a.remove();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
-        downloaded = true;
+        return true;
       } catch (e) {
-        downloaded = false;
+        return false;
       }
+    }
 
+    function exportTextArtifact(text, filename, mimeType, triggerBtn) {
+      const downloaded = triggerBlobDownload(text, filename, mimeType);
       if (downloaded) {
         flashExportStatus(triggerBtn, 'Downloaded');
       }
@@ -1509,24 +1518,24 @@
     }
 
     function exportChronologicalMarkdown(triggerBtn) {
-      const d = PRESENTATION_DATA;
+      const presentation = PRESENTATION_DATA;
       const lines = [
-        `# Presentation Summary: ${sanitizeMdCell(d.presentationTitle)}`,
+        `# Presentation Summary: ${sanitizeMdCell(presentation.presentationTitle)}`,
         '',
-        `**Date:** ${sanitizeMdCell(d.date)}  `,
-        `**Presenter(s):** ${(d.presenters || []).map(sanitizeMdCell).join(', ')}`,
+        `**Date:** ${sanitizeMdCell(presentation.date)}  `,
+        `**Presenter(s):** ${(presentation.presenters || []).map(sanitizeMdCell).join(', ')}`,
         '',
         '---',
         '',
         '## Chronological Presentation Summary',
         ''
       ];
-      (d.segments || []).forEach((s, idx) => {
-        lines.push(`### ${sanitizeMdCell(s.order || (idx + 1))}. ${sanitizeMdCell(s.title)}`, '');
-        if (s.presenter) lines.push(`- **Presenter:** ${sanitizeMdCell(s.presenter)}`);
-        lines.push(`- **What Was Presented & Said:** ${sanitizeMdCell(s.summary)}`);
-        if (s.visualsAndMetrics) lines.push(`- **Slide Visuals & Metrics Cited:** ${sanitizeMdCell(s.visualsAndMetrics)}`);
-        if (s.takeaway) lines.push(`- **Stated Key Takeaway:** ${sanitizeMdCell(s.takeaway)}`);
+      (presentation.segments || []).forEach((segment, idx) => {
+        lines.push(`### ${sanitizeMdCell(segment.order || (idx + 1))}. ${sanitizeMdCell(segment.title)}`, '');
+        if (segment.presenter) lines.push(`- **Presenter:** ${sanitizeMdCell(segment.presenter)}`);
+        lines.push(`- **What Was Presented & Said:** ${sanitizeMdCell(segment.summary)}`);
+        if (segment.visualsAndMetrics) lines.push(`- **Slide Visuals & Metrics Cited:** ${sanitizeMdCell(segment.visualsAndMetrics)}`);
+        if (segment.takeaway) lines.push(`- **Stated Key Takeaway:** ${sanitizeMdCell(segment.takeaway)}`);
         lines.push('');
       });
       exportTextArtifact(
@@ -1559,11 +1568,10 @@
     })();
 
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') {
-        const drawer = document.getElementById('inspector-drawer');
-        if (drawer && drawer.classList.contains('open')) {
-          closeInspector();
-        }
+      if (e.key !== 'Escape') return;
+      const drawer = document.getElementById('inspector-drawer');
+      if (drawer && drawer.classList.contains('open')) {
+        closeInspector();
       }
     });
 
