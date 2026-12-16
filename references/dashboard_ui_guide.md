@@ -72,15 +72,15 @@ When running in **Presentation Mode**, the dashboard ([templates/presentation_da
 
 ## 3. Light and Dark Theme Specifications ([DESIGN.md](../DESIGN.md))
 
-- **Theme Switcher (`#theme-toggle-btn`):** A single plain-text toggle button switching between `Light` and `Dark` modes (`localStorage` key `dashboard_theme`).
-- **Light Mode (`[data-theme="light"]`):**
+- **Theme Selector (`#themeSelector`):** A 3-way icon-only segmented button group (`#themeBtnLight`, `#themeBtnDark`, `#themeBtnSystem`) switching between `light`, `dark`, and `system` modes (`localStorage` key `dashboard_theme`, default `system`) with zero visible text inside buttons and live `prefers-color-scheme` sync.
+- **Light Mode (`:root[data-theme="light"]`):**
   - Base Background: `#FAFAF9`
   - Cards and Surfaces: `#FFFFFF`
   - Borders and Chart Gridlines: `#E7E5E4` (`1px solid`, `6px` to `8px` border-radius)
   - Text Primary: `#1C1917`
   - Text Secondary: `#57534E`
   - Accessible Accent Text: `#0F766E` (Teal), `#B45309` (Amber), `#4338CA` (Indigo), `#047857` (Emerald), `#BE123C` (Rose)
-- **Dark Mode (`:root, [data-theme="dark"]`):**
+- **Dark Mode (`:root, :root[data-theme="dark"]`):**
   - Base Background: `#0D0E11`
   - Cards and Surfaces: `#16171D`
   - Borders and Chart Gridlines: `#292A30` (`1px solid`, `6px` to `8px` border-radius)

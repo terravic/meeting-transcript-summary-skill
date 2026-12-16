@@ -17,7 +17,7 @@ The standalone HTML dashboards generated from `templates/meeting_dashboard_templ
 
 | Key Name | Storage Mechanism | Category | Purpose | Expiration | Third-Party Sharing |
 |---|---|---|---|---|---|
-| `dashboard_theme` | `window.localStorage` | Strictly Functional (User Interface Preference) | Remembers whether the user toggled `light` or `dark` color mode when viewing the local dashboard. | Persistent in local browser profile until cleared by user | None (never transmitted over any network) |
+| `dashboard_theme` | `window.localStorage` | Strictly Functional (User Interface Preference) | Remembers whether the user selected `light`, `dark`, or `system` color mode when viewing the local dashboard. | Persistent in local browser profile until cleared by user | None (never transmitted over any network) |
 
 ## 3. Managing or Clearing Local Storage
 

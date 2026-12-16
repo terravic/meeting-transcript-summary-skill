@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -7,7 +7,7 @@
   <meta name="description" content="Interactive Relationship Node Map and Chronological Presentation Dashboard">
   <title>Presentation Evaluation Dashboard</title>
   <style>
-    :root, [data-theme="dark"] {
+    :root, :root[data-theme="dark"] {
       --bg-base: #0D0E11;
       --bg-surface: #16171D;
       --border-color: #292A30;
@@ -28,6 +28,7 @@
       --viz-indigo-text: #818CF8;
       --viz-emerald-text: #34D399;
       --viz-rose-text: #FB7185;
+      --viz-active-bg: #0F766E;
 
       --radius-sm: 6px;
       --radius-md: 8px;
@@ -35,7 +36,7 @@
       --font-mono: ui-monospace, monospace;
     }
 
-    [data-theme="light"] {
+    :root[data-theme="light"] {
       --bg-base: #FAFAF9;
       --bg-surface: #FFFFFF;
       --border-color: #E7E5E4;
@@ -127,33 +128,45 @@
       background-color: var(--bg-base);
     }
 
-    .theme-toggle-btn {
-      width: auto;
-      height: 30px;
-      padding: 0 10px;
+    .theme-selector {
       display: inline-flex;
       align-items: center;
-      justify-content: center;
       background-color: var(--bg-base);
       border: 1px solid var(--border-color);
       border-radius: var(--radius-sm);
-      color: var(--text-primary);
-      font-family: var(--font-mono);
-      font-size: 0.72rem;
-      font-weight: 500;
+      padding: 2px;
+      gap: 2px;
+    }
+
+    .theme-selector-btn {
+      width: 26px;
+      height: 26px;
+      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background-color: transparent;
+      border: none;
+      border-radius: 4px;
+      color: var(--text-secondary);
       cursor: pointer;
-      transition: background-color 0.15s ease, border-color 0.15s ease;
+      transition: background-color 0.15s ease, color 0.15s ease;
     }
 
-    .theme-toggle-btn:hover {
+    .theme-selector-btn:hover {
       background-color: var(--surface-hover);
-      border-color: var(--text-secondary);
+      color: var(--text-primary);
     }
 
-    [data-theme="dark"] .theme-toggle-btn .label-dark { display: none; }
-    [data-theme="dark"] .theme-toggle-btn .label-light { display: inline; }
-    [data-theme="light"] .theme-toggle-btn .label-light { display: none; }
-    [data-theme="light"] .theme-toggle-btn .label-dark { display: inline; }
+    .theme-selector-btn[aria-pressed="true"] {
+      background-color: var(--viz-active-bg);
+      color: #FFFFFF;
+    }
+
+    .theme-selector-btn svg {
+      display: block;
+      pointer-events: none;
+    }
 
     .nav-tabs {
       display: flex;
@@ -526,6 +539,28 @@
       .inspector-drawer { width: 100%; }
     }
   </style>
+  <script>
+    // Apply saved or system color scheme before first paint to prevent FOUC.
+    (function () {
+      let pref = 'system';
+      try {
+        const stored = localStorage.getItem('dashboard_theme');
+        if (stored === 'light' || stored === 'dark' || stored === 'system') {
+          pref = stored;
+        }
+      } catch (err) {
+        // Ignore SecurityError in sandboxed file:// contexts.
+      }
+      let effective = pref;
+      if (pref === 'system') {
+        effective = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+          ? 'dark'
+          : 'light';
+      }
+      document.documentElement.dataset.theme = effective;
+      document.documentElement.dataset.themePref = pref;
+    })();
+  </script>
 </head>
 <body>
 
@@ -539,10 +574,25 @@
         <div class="header-controls">
           <span class="mono-chip" id="badge-segments">0 Segments</span>
           <span class="mono-chip" id="display-date">Date</span>
-          <button type="button" class="theme-toggle-btn" id="theme-toggle-btn" onclick="toggleTheme()" aria-label="Toggle color theme" title="Toggle color theme">
-            <span class="label-light">Light</span>
-            <span class="label-dark">Dark</span>
-          </button>
+          <div id="themeSelector" class="theme-selector" role="group" aria-label="Color theme">
+            <button type="button" id="themeBtnLight" class="theme-selector-btn" data-theme="light" title="Light theme" aria-label="Light theme" aria-pressed="false">
+              <svg viewBox="0 0 24 24" aria-hidden="true" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="4"></circle>
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
+              </svg>
+            </button>
+            <button type="button" id="themeBtnDark" class="theme-selector-btn" data-theme="dark" title="Dark theme" aria-label="Dark theme" aria-pressed="false">
+              <svg viewBox="0 0 24 24" aria-hidden="true" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+              </svg>
+            </button>
+            <button type="button" id="themeBtnSystem" class="theme-selector-btn" data-theme="system" title="System theme" aria-label="System theme" aria-pressed="false">
+              <svg viewBox="0 0 24 24" aria-hidden="true" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="3" width="20" height="14" rx="2"></rect>
+                <path d="M8 21h8M12 17v4"></path>
+              </svg>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -571,9 +621,9 @@
         </div>
 
         <div class="graph-controls">
-          <button type="button" class="ctrl-btn" onclick="zoomGraphAt(1.2)" title="Zoom In" aria-label="Zoom In">+</button>
-          <button type="button" class="ctrl-btn" onclick="zoomGraphAt(0.82)" title="Zoom Out" aria-label="Zoom Out">-</button>
-          <button type="button" class="ctrl-btn" onclick="graphResetZoom()" title="Reset View" aria-label="Reset View">Reset</button>
+          <button type="button" class="ctrl-btn" id="btn-zoom-in" onclick="zoomGraphAt(1.2)" title="Zoom In" aria-label="Zoom In">+</button>
+          <button type="button" class="ctrl-btn" id="btn-zoom-out" onclick="zoomGraphAt(0.82)" title="Zoom Out" aria-label="Zoom Out">-</button>
+          <button type="button" class="ctrl-btn" id="btn-zoom-reset" onclick="graphResetZoom()" title="Reset View" aria-label="Reset View">Reset</button>
         </div>
 
         <div class="graph-stage-area" id="graph-stage-container">
@@ -613,8 +663,8 @@
       <div class="walkthrough-toolbar">
         <span class="cell-title">Chronological Sequence</span>
         <div style="display:flex; gap:0.5rem;">
-          <button type="button" class="ctrl-btn" onclick="expandAllSegments(true)">Expand All</button>
-          <button type="button" class="ctrl-btn" onclick="expandAllSegments(false)">Collapse All</button>
+          <button type="button" class="ctrl-btn" onclick="setAllSegmentsOpen(true)">Expand All</button>
+          <button type="button" class="ctrl-btn" onclick="setAllSegmentsOpen(false)">Collapse All</button>
           <button type="button" class="ctrl-btn" id="btn-export-md" onclick="exportChronologicalMarkdown(this)">Export Markdown</button>
         </div>
       </div>
@@ -646,6 +696,18 @@
       '#059669': 'var(--viz-emerald-text)',
       '#E11D48': 'var(--viz-rose-text)'
     };
+    const CHART_GRID_COLOR = {
+      dark: '#292A30',
+      light: '#E7E5E4'
+    };
+    const HTML_ESCAPE_MAP = {
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;'
+    };
+    const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
     const PLACEHOLDER_DATES = new Set(['', 'YYYY-MM-DD', 'Not Specified', '[Not Specified]']);
     const GRAPH_PHYSICS = {
       MIN_ZOOM: 0.4,
@@ -664,25 +726,17 @@
     };
 
     function hexToRgba(hex, alpha) {
-      const clean = sanitizeHexColor(hex, '#0D9488').slice(1);
-      const r = parseInt(clean.slice(0, 2), 16);
-      const g = parseInt(clean.slice(2, 4), 16);
-      const b = parseInt(clean.slice(4, 6), 16);
-      return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+      const rgb = parseInt(sanitizeHexColor(hex, '#0D9488').slice(1), 16);
+      return `rgba(${(rgb >> 16) & 255}, ${(rgb >> 8) & 255}, ${rgb & 255}, ${alpha})`;
     }
 
     function escapeHtml(val) {
-      return String(val == null ? '' : val)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
+      return String(val == null ? '' : val).replace(/[&<>"']/g, ch => HTML_ESCAPE_MAP[ch]);
     }
 
     function sanitizeHexColor(val, fallback) {
       const str = String(val || '').trim();
-      return /^#[0-9A-Fa-f]{6}$/.test(str) ? str : (fallback || '#0D9488');
+      return HEX_COLOR_RE.test(str) ? str : (fallback || '#0D9488');
     }
 
     function resolveTextAccentColor(hexColor) {
@@ -788,6 +842,7 @@
       zoom: 1.0,
       panX: 0,
       panY: 0,
+      panRafId: null,
       isPanning: false,
       panStartX: 0,
       panStartY: 0,
@@ -797,6 +852,7 @@
       hasDraggedMoved: false,
       dragMovedThisFrame: false,
       lastFocusedNodeEl: null,
+      activeInspectorItem: null,
       svgRect: null,
       viewportEl: null,
       animId: null,
@@ -807,9 +863,23 @@
     };
 
     function updateGraphViewportTransform() {
+      if (graphState.panRafId) {
+        cancelAnimationFrame(graphState.panRafId);
+        graphState.panRafId = null;
+      }
       if (graphState.viewportEl) {
         graphState.viewportEl.setAttribute('transform', `translate(${graphState.panX}, ${graphState.panY}) scale(${graphState.zoom})`);
       }
+    }
+
+    function scheduleViewportTransform() {
+      if (graphState.panRafId) return;
+      graphState.panRafId = requestAnimationFrame(() => {
+        graphState.panRafId = null;
+        if (graphState.viewportEl) {
+          graphState.viewportEl.setAttribute('transform', `translate(${graphState.panX}, ${graphState.panY}) scale(${graphState.zoom})`);
+        }
+      });
     }
 
     function stopGraphAnimation() {
@@ -822,13 +892,9 @@
     function zoomGraphAt(factor, pivotX, pivotY) {
       const newZoom = Math.min(GRAPH_PHYSICS.MAX_ZOOM, Math.max(GRAPH_PHYSICS.MIN_ZOOM, graphState.zoom * factor));
       if (newZoom === graphState.zoom) return;
-      let px = pivotX;
-      let py = pivotY;
-      if (px == null || py == null) {
-        const svg = document.getElementById('graph-svg');
-        px = px ?? (svg ? svg.clientWidth || 840 : 840) / 2;
-        py = py ?? (svg ? svg.clientHeight || 600 : 600) / 2;
-      }
+      const svg = (pivotX == null || pivotY == null) ? document.getElementById('graph-svg') : null;
+      const px = pivotX ?? ((svg && svg.clientWidth) || 840) / 2;
+      const py = pivotY ?? ((svg && svg.clientHeight) || 600) / 2;
       const ratio = newZoom / graphState.zoom;
       graphState.panX = px - (px - graphState.panX) * ratio;
       graphState.panY = py - (py - graphState.panY) * ratio;
@@ -883,11 +949,13 @@
         const pIdx = idx % PALETTE.length;
         const nodeColor = sanitizeHexColor(seg.color, PALETTE[pIdx]);
         const matchedIdx = PALETTE.indexOf(nodeColor.toUpperCase());
+        const shortTitle = seg.shortTitle || (seg.title || '').split(' ').slice(0, 2).join(' ');
         const node = {
           id,
           order: seg.order || (idx + 1),
           title: seg.title || '',
-          shortTitle: seg.shortTitle || (seg.title || '').split(' ').slice(0, 2).join(' '),
+          shortTitle,
+          searchText: `${seg.title || ''}\n${shortTitle}\n${seg.summary || ''}\n${seg.visualsAndMetrics || ''}`.toLowerCase(),
           color: nodeColor,
           paletteIdx: matchedIdx !== -1 ? matchedIdx : pIdx,
           x: cx + radius * Math.cos(angle),
@@ -951,7 +1019,7 @@
       const splitIdx = Math.ceil(words.length / 2);
       const line1 = escapeHtml(words.slice(0, splitIdx).join(' '));
       const line2 = escapeHtml(words.slice(splitIdx).join(' '));
-      const safeColor = sanitizeHexColor(node.color, '#0D9488');
+      const safeColor = node.color;
       const safeTextCol = resolveTextAccentColor(safeColor);
       nodeG.innerHTML = `
         <circle cx="0" cy="0" r="${node.r}" fill="var(--bg-surface)" stroke="${safeColor}" stroke-width="2.5"/>
@@ -1091,8 +1159,53 @@
       const getNodeFromEvent = (e) => {
         const group = e.target.closest ? e.target.closest('.node-group') : null;
         if (!group) return null;
-        const node = graphState.nodeMap.get(group.getAttribute('data-node-id'));
+        const node = graphState.nodeMap.get(group.dataset.nodeId);
         return node ? { node, group } : null;
+      };
+
+      const onPointerMove = (e) => {
+        if (graphState.isPanning) {
+          graphState.panX = e.clientX - graphState.panStartX;
+          graphState.panY = e.clientY - graphState.panStartY;
+          scheduleViewportTransform();
+          return;
+        }
+        if (!graphState.draggedNode) return;
+        if (
+          Math.abs(e.clientX - graphState.dragStartX) > GRAPH_PHYSICS.DRAG_THRESHOLD_PX ||
+          Math.abs(e.clientY - graphState.dragStartY) > GRAPH_PHYSICS.DRAG_THRESHOLD_PX
+        ) {
+          graphState.hasDraggedMoved = true;
+        }
+        const rect = graphState.svgRect;
+        graphState.draggedNode.x = (e.clientX - rect.left - graphState.panX) / graphState.zoom;
+        graphState.draggedNode.y = (e.clientY - rect.top - graphState.panY) / graphState.zoom;
+        graphState.draggedNode.vx = 0;
+        graphState.draggedNode.vy = 0;
+        graphState.dragMovedThisFrame = true;
+        wakeLayoutCalculation(40);
+      };
+
+      const endPointerInteraction = () => {
+        window.removeEventListener('mousemove', onPointerMove);
+        window.removeEventListener('mouseup', endPointerInteraction);
+        window.removeEventListener('blur', endPointerInteraction);
+        if (graphState.isPanning) {
+          graphState.isPanning = false;
+          updateGraphViewportTransform();
+          if (container) container.classList.remove('grabbing');
+        }
+        if (graphState.draggedNode) {
+          graphState.draggedNode = null;
+          graphState.svgRect = null;
+          graphState.dragMovedThisFrame = false;
+        }
+      };
+
+      const startPointerInteraction = () => {
+        window.addEventListener('mousemove', onPointerMove, { passive: true });
+        window.addEventListener('mouseup', endPointerInteraction);
+        window.addEventListener('blur', endPointerInteraction);
       };
 
       viewport.addEventListener('keydown', (e) => {
@@ -1114,16 +1227,16 @@
         graphState.hasDraggedMoved = false;
         graphState.dragMovedThisFrame = false;
         graphState.svgRect = svg.getBoundingClientRect();
+        startPointerInteraction();
       });
 
       viewport.addEventListener('click', (e) => {
         const hit = getNodeFromEvent(e);
         if (!hit) return;
         e.stopPropagation();
-        if (!graphState.hasDraggedMoved) {
-          graphState.lastFocusedNodeEl = hit.group;
-          selectGraphNode(hit.node);
-        }
+        if (graphState.hasDraggedMoved) return;
+        graphState.lastFocusedNodeEl = hit.group;
+        selectGraphNode(hit.node);
       });
 
       svg.addEventListener('wheel', (e) => {
@@ -1140,47 +1253,14 @@
       }, { passive: false });
 
       svg.addEventListener('mousedown', (e) => {
-        if (e.target === svg || e.target.id === 'graph-grid-bg' || e.target.id === 'graph-viewport') {
-          graphState.isPanning = true;
-          graphState.panStartX = e.clientX - graphState.panX;
-          graphState.panStartY = e.clientY - graphState.panY;
-          if (container) container.classList.add('grabbing');
-        }
-      });
-
-      window.addEventListener('mousemove', (e) => {
-        if (graphState.isPanning) {
-          graphState.panX = e.clientX - graphState.panStartX;
-          graphState.panY = e.clientY - graphState.panStartY;
-          updateGraphViewportTransform();
+        if (e.target !== svg && e.target.id !== 'graph-grid-bg' && e.target.id !== 'graph-viewport') {
           return;
         }
-        if (!graphState.draggedNode) return;
-        if (
-          Math.abs(e.clientX - graphState.dragStartX) > GRAPH_PHYSICS.DRAG_THRESHOLD_PX ||
-          Math.abs(e.clientY - graphState.dragStartY) > GRAPH_PHYSICS.DRAG_THRESHOLD_PX
-        ) {
-          graphState.hasDraggedMoved = true;
-        }
-        const rect = graphState.svgRect || svg.getBoundingClientRect();
-        graphState.draggedNode.x = (e.clientX - rect.left - graphState.panX) / graphState.zoom;
-        graphState.draggedNode.y = (e.clientY - rect.top - graphState.panY) / graphState.zoom;
-        graphState.draggedNode.vx = 0;
-        graphState.draggedNode.vy = 0;
-        graphState.dragMovedThisFrame = true;
-        wakeLayoutCalculation(40);
-      });
-
-      window.addEventListener('mouseup', () => {
-        if (graphState.isPanning) {
-          graphState.isPanning = false;
-          if (container) container.classList.remove('grabbing');
-        }
-        if (graphState.draggedNode) {
-          graphState.draggedNode = null;
-          graphState.svgRect = null;
-          graphState.dragMovedThisFrame = false;
-        }
+        graphState.isPanning = true;
+        graphState.panStartX = e.clientX - graphState.panX;
+        graphState.panStartY = e.clientY - graphState.panY;
+        if (container) container.classList.add('grabbing');
+        startPointerInteraction();
       });
     }
 
@@ -1269,38 +1349,51 @@
       return maxSpeedSq;
     }
 
+    function roundPx(val) {
+      return Math.round(val * 10) / 10;
+    }
+
     function syncGraphDom() {
       const halfLabelW = GRAPH_PHYSICS.EDGE_LABEL_WIDTH / 2;
       const halfLabelH = GRAPH_PHYSICS.EDGE_LABEL_HEIGHT / 2;
 
       for (let i = 0; i < graphState.links.length; i++) {
         const link = graphState.links[i];
+        let x1, y1, x2, y2;
         if (link.isRadial) {
-          link.domLine.setAttribute('x1', link.from.x);
-          link.domLine.setAttribute('y1', link.from.y);
-          link.domLine.setAttribute('x2', link.to.x);
-          link.domLine.setAttribute('y2', link.to.y);
-          continue;
+          x1 = roundPx(link.from.x);
+          y1 = roundPx(link.from.y);
+          x2 = roundPx(link.to.x);
+          y2 = roundPx(link.to.y);
+        } else {
+          const dx = link.to.x - link.from.x;
+          const dy = link.to.y - link.from.y;
+          const dist = Math.sqrt(dx * dx + dy * dy) || 0.001;
+          if (dist <= link.from.r + link.to.r) continue;
+          const ux = dx / dist;
+          const uy = dy / dist;
+          x1 = roundPx(link.from.x + ux * link.from.r);
+          y1 = roundPx(link.from.y + uy * link.from.r);
+          x2 = roundPx(link.to.x - ux * link.to.r);
+          y2 = roundPx(link.to.y - uy * link.to.r);
         }
 
-        const dx = link.to.x - link.from.x;
-        const dy = link.to.y - link.from.y;
-        const dist = Math.sqrt(dx * dx + dy * dy) || 0.001;
-        if (dist <= link.from.r + link.to.r) continue;
+        if (link._x1 === x1 && link._y1 === y1 && link._x2 === x2 && link._y2 === y2) {
+          continue;
+        }
+        link._x1 = x1;
+        link._y1 = y1;
+        link._x2 = x2;
+        link._y2 = y2;
 
-        const startX = link.from.x + (dx / dist) * link.from.r;
-        const startY = link.from.y + (dy / dist) * link.from.r;
-        const endX = link.to.x - (dx / dist) * link.to.r;
-        const endY = link.to.y - (dy / dist) * link.to.r;
-
-        link.domLine.setAttribute('x1', startX);
-        link.domLine.setAttribute('y1', startY);
-        link.domLine.setAttribute('x2', endX);
-        link.domLine.setAttribute('y2', endY);
+        link.domLine.setAttribute('x1', x1);
+        link.domLine.setAttribute('y1', y1);
+        link.domLine.setAttribute('x2', x2);
+        link.domLine.setAttribute('y2', y2);
 
         if (link.domRect && link.domText) {
-          const midX = (startX + endX) / 2;
-          const midY = (startY + endY) / 2;
+          const midX = roundPx((x1 + x2) / 2);
+          const midY = roundPx((y1 + y2) / 2);
           link.domRect.setAttribute('x', midX - halfLabelW);
           link.domRect.setAttribute('y', midY - halfLabelH);
           link.domText.setAttribute('x', midX);
@@ -1310,7 +1403,12 @@
 
       for (let i = 0; i < graphState.nodes.length; i++) {
         const node = graphState.nodes[i];
-        node.domG.setAttribute('transform', `translate(${node.x}, ${node.y})`);
+        const rx = roundPx(node.x);
+        const ry = roundPx(node.y);
+        if (node._rx === rx && node._ry === ry) continue;
+        node._rx = rx;
+        node._ry = ry;
+        node.domG.setAttribute('transform', `translate(${rx}, ${ry})`);
       }
     }
 
@@ -1358,15 +1456,18 @@
 
     function openInspector(seg, moveFocus = true) {
       if (!seg) return;
-      const safeTitle = seg.title || 'Segment Detail';
-      document.getElementById('inspector-title').textContent = seg.order ? `#${seg.order} - ${safeTitle}` : safeTitle;
-      document.getElementById('inspector-presenter').textContent = seg.presenter || '';
-      document.getElementById('inspector-summary').textContent = seg.summary || '';
-      document.getElementById('inspector-visuals').textContent = seg.visualsAndMetrics || '';
-      document.getElementById('inspector-takeaway').textContent = seg.takeaway || '';
       const drawer = document.getElementById('inspector-drawer');
-      drawer.classList.add('open');
-      drawer.setAttribute('aria-hidden', 'false');
+      if (graphState.activeInspectorItem !== seg || !drawer.classList.contains('open')) {
+        graphState.activeInspectorItem = seg;
+        const safeTitle = seg.title || 'Segment Detail';
+        document.getElementById('inspector-title').textContent = seg.order ? `#${seg.order} - ${safeTitle}` : safeTitle;
+        document.getElementById('inspector-presenter').textContent = seg.presenter || '';
+        document.getElementById('inspector-summary').textContent = seg.summary || '';
+        document.getElementById('inspector-visuals').textContent = seg.visualsAndMetrics || '';
+        document.getElementById('inspector-takeaway').textContent = seg.takeaway || '';
+        drawer.classList.add('open');
+        drawer.setAttribute('aria-hidden', 'false');
+      }
       const closeBtn = document.getElementById('inspector-close-btn');
       if (moveFocus && closeBtn && graphState.lastFocusedNodeEl) closeBtn.focus();
     }
@@ -1375,6 +1476,7 @@
       const drawer = document.getElementById('inspector-drawer');
       drawer.classList.remove('open');
       drawer.setAttribute('aria-hidden', 'true');
+      graphState.activeInspectorItem = null;
       if (restoreFocus && graphState.lastFocusedNodeEl) {
         graphState.lastFocusedNodeEl.focus();
         graphState.lastFocusedNodeEl = null;
@@ -1393,12 +1495,7 @@
       const matchedIds = new Set();
       let firstMatch = null;
       graphState.nodes.forEach(n => {
-        const matches = !n.isRoot && (
-          (n.title || '').toLowerCase().includes(normalizedQuery) ||
-          (n.shortTitle || '').toLowerCase().includes(normalizedQuery) ||
-          (n.segData.summary || '').toLowerCase().includes(normalizedQuery) ||
-          (n.segData.visualsAndMetrics || '').toLowerCase().includes(normalizedQuery)
-        );
+        const matches = !n.isRoot && n.searchText.includes(normalizedQuery);
         if (matches) {
           matchedIds.add(n.id);
           if (!firstMatch) firstMatch = n;
@@ -1448,23 +1545,23 @@
       }).join('');
     }
 
-    function setSegmentOpen(idx, isOpen) {
-      const el = document.getElementById('segment-body-' + idx);
+    function setSegmentOpen(idx, isOpen, bodyEl) {
+      const el = bodyEl || document.getElementById('segment-body-' + idx);
       if (!el) return;
       el.classList.toggle('open', isOpen);
       const btn = document.getElementById('seg-btn-' + idx);
       const ind = document.getElementById('seg-ind-' + idx);
-      if (btn) btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+      if (btn) btn.setAttribute('aria-expanded', String(isOpen));
       if (ind) ind.textContent = isOpen ? '[OPEN]' : '[CLOSED]';
     }
 
     function toggleSegment(idx) {
       const el = document.getElementById('segment-body-' + idx);
-      if (el) setSegmentOpen(idx, !el.classList.contains('open'));
+      if (el) setSegmentOpen(idx, !el.classList.contains('open'), el);
     }
 
-    function expandAllSegments(openState) {
-      document.querySelectorAll('.record-body').forEach((_, idx) => setSegmentOpen(idx, openState));
+    function setAllSegmentsOpen(openState) {
+      document.querySelectorAll('.record-body').forEach((el, idx) => setSegmentOpen(idx, openState, el));
     }
 
     function flashExportStatus(triggerBtn, statusText) {
@@ -1473,7 +1570,7 @@
         triggerBtn.dataset.origLabel = triggerBtn.textContent;
       }
       triggerBtn.textContent = statusText;
-      triggerBtn.setAttribute('data-export-status', statusText);
+      triggerBtn.dataset.exportStatus = statusText;
       clearTimeout(triggerBtn._statusTimer);
       triggerBtn._statusTimer = setTimeout(() => {
         triggerBtn.textContent = triggerBtn.dataset.origLabel;
@@ -1546,26 +1643,79 @@
       );
     }
 
-    function toggleTheme() {
-      const currentTheme = document.documentElement.getAttribute('data-theme') || 'dark';
-      const newTheme = currentTheme === 'dark' ? 'light' : 'dark';
-      document.documentElement.setAttribute('data-theme', newTheme);
-      try {
-        localStorage.setItem('dashboard_theme', newTheme);
-      } catch (e) {
-        // Ignore SecurityError in sandboxed file:// contexts
+    const THEME_STORAGE_KEY = 'dashboard_theme';
+    const VALID_THEMES = new Set(['light', 'dark', 'system']);
+    const systemThemeQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+    let currentThemePref = 'system';
+    let currentEffectiveTheme = '';
+    let themeInitialized = false;
+    let mediaQueryBound = false;
+
+    function resolveEffectiveTheme(pref, systemDarkOverride) {
+      if (pref === 'light' || pref === 'dark') return pref;
+      const isDark = typeof systemDarkOverride === 'boolean'
+        ? systemDarkOverride
+        : Boolean(systemThemeQuery && systemThemeQuery.matches);
+      return isDark ? 'dark' : 'light';
+    }
+
+    function refreshThemedVisuals(effective) {
+      // Explicitly sync concrete stroke hex on SVG <pattern> paths: some browsers do not repaint CSS vars inside <defs>.
+      const gridPath = document.querySelector('#chart-grid-pattern path');
+      if (gridPath && CHART_GRID_COLOR[effective]) {
+        gridPath.setAttribute('stroke', CHART_GRID_COLOR[effective]);
       }
     }
 
-    (function initTheme() {
-      let savedTheme = 'dark';
-      try {
-        savedTheme = localStorage.getItem('dashboard_theme') === 'light' ? 'light' : 'dark';
-      } catch (e) {
-        // Ignore SecurityError in sandboxed file:// contexts
+    function updateThemeSelectorUI(pref) {
+      document.querySelectorAll('#themeSelector .theme-selector-btn').forEach(btn => {
+        btn.setAttribute('aria-pressed', String(btn.dataset.theme === pref));
+      });
+    }
+
+    function applyThemePreference(pref, { persist = false, systemDark } = {}) {
+      const normalized = VALID_THEMES.has(pref) ? pref : 'system';
+      const effective = resolveEffectiveTheme(normalized, systemDark);
+      if (themeInitialized && normalized === currentThemePref && effective === currentEffectiveTheme && !persist) {
+        return;
       }
-      document.documentElement.setAttribute('data-theme', savedTheme);
-    })();
+      themeInitialized = true;
+      currentThemePref = normalized;
+      currentEffectiveTheme = effective;
+      document.documentElement.dataset.theme = effective;
+      document.documentElement.dataset.themePref = normalized;
+      updateThemeSelectorUI(normalized);
+      if (persist) {
+        try {
+          localStorage.setItem(THEME_STORAGE_KEY, normalized);
+        } catch (err) {
+          // Ignore SecurityError in sandboxed file:// contexts.
+        }
+      }
+      refreshThemedVisuals(effective);
+    }
+
+    function initThemeControls() {
+      applyThemePreference(document.documentElement.dataset.themePref || 'system');
+
+      const selector = document.getElementById('themeSelector');
+      if (selector && selector.dataset.themeBound !== 'true') {
+        selector.dataset.themeBound = 'true';
+        selector.addEventListener('click', (e) => {
+          const btn = e.target.closest ? e.target.closest('.theme-selector-btn') : null;
+          if (!btn) return;
+          applyThemePreference(btn.dataset.theme, { persist: true });
+        });
+      }
+
+      if (systemThemeQuery && !mediaQueryBound) {
+        mediaQueryBound = true;
+        systemThemeQuery.addEventListener('change', (e) => {
+          if (currentThemePref !== 'system') return;
+          applyThemePreference('system', { systemDark: e.matches });
+        });
+      }
+    }
 
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape') return;
@@ -1578,6 +1728,7 @@
     window.addEventListener('DOMContentLoaded', () => {
       bindTablistKeyboard();
       initDashboard(PRESENTATION_DATA);
+      initThemeControls();
     });
   </script>
 </body>

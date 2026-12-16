@@ -19,7 +19,7 @@ This Privacy Policy describes how `{{ORGANIZATION_NAME}}` processes personal dat
 
 1. **Transcript Inputs:** Spoken dialogue, participant names, presenter names, role titles, dates, timestamps, and task assignments contained in user-supplied `.txt`, `.vtt`, or `.srt` files.
 2. **Generated Outputs:** Structured Markdown summaries and local HTML dashboard files derived exclusively from user-supplied transcript inputs.
-3. **Client-Side Preference State:** A single local browser preference key (`dashboard_theme` set to `light` or `dark`) stored in `window.localStorage` when viewing a generated HTML dashboard locally.
+3. **Client-Side Preference State:** A single local browser preference key (`dashboard_theme` set to `light`, `dark`, or `system`) stored in `window.localStorage` when viewing a generated HTML dashboard locally.
 
 ## 3. Architecture and Data Minimization
 

@@ -44,6 +44,92 @@ class _BodyAttrCollector(HTMLParser):
             self.in_script = False
 
 
+_VOID_HTML_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+})
+
+_THEME_PROBE_JS = textwrap.dedent("""
+    const btnLight = document.getElementById('themeBtnLight');
+    const btnDark = document.getElementById('themeBtnDark');
+    const btnSystem = document.getElementById('themeBtnSystem');
+    const getPressed = () => [btnLight, btnDark, btnSystem].map(b => b.getAttribute('aria-pressed')).join(',');
+    const getGridStroke = () => document.querySelector('#chart-grid-pattern path')?.getAttribute('stroke') || '';
+    document.body.setAttribute('data-theme-selector-text', (document.getElementById('themeSelector').textContent || '').trim());
+    document.body.setAttribute('data-theme-init-pref', document.documentElement.getAttribute('data-theme-pref') || '');
+    document.body.setAttribute('data-theme-init-pressed', getPressed());
+    btnLight.click();
+    document.body.setAttribute('data-theme-after-light', document.documentElement.getAttribute('data-theme') || '');
+    document.body.setAttribute('data-theme-light-pressed', getPressed());
+    document.body.setAttribute('data-grid-stroke-light', getGridStroke());
+    btnDark.click();
+    document.body.setAttribute('data-theme-after-dark', document.documentElement.getAttribute('data-theme') || '');
+    document.body.setAttribute('data-theme-dark-pressed', getPressed());
+    document.body.setAttribute('data-grid-stroke-dark', getGridStroke());
+    btnSystem.click();
+    document.body.setAttribute('data-theme-after-system-pref', document.documentElement.getAttribute('data-theme-pref') || '');
+    if (systemThemeQuery && typeof MediaQueryListEvent === 'function') {
+      systemThemeQuery.dispatchEvent(new MediaQueryListEvent('change', { matches: true, media: '(prefers-color-scheme: dark)' }));
+      document.body.setAttribute('data-theme-sys-dark', document.documentElement.getAttribute('data-theme') || '');
+      systemThemeQuery.dispatchEvent(new MediaQueryListEvent('change', { matches: false, media: '(prefers-color-scheme: dark)' }));
+      document.body.setAttribute('data-theme-sys-light', document.documentElement.getAttribute('data-theme') || '');
+    }
+""").strip()
+
+
+class _ThemeSelectorParser(HTMLParser):
+    """Extracts #themeSelector button metadata and visible text."""
+
+    def __init__(self):
+        super().__init__()
+        self.depth = 0
+        self.in_selector = False
+        self.found_selector = False
+        self.selector_attrs = {}
+        self.buttons = []
+        self.current_btn = None
+        self.visible_text = []
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = dict(attrs)
+        if not self.in_selector:
+            if attr_map.get("id") == "themeSelector":
+                self.in_selector = True
+                self.found_selector = True
+                self.selector_attrs = attr_map
+                self.depth = 1
+            return
+        if tag not in _VOID_HTML_TAGS:
+            self.depth += 1
+        if tag == "button":
+            self.current_btn = {
+                "attrs": attr_map,
+                "svg_count": 0,
+                "svg_aria_hidden": [],
+            }
+            self.buttons.append(self.current_btn)
+        elif tag == "svg" and self.current_btn is not None:
+            self.current_btn["svg_count"] += 1
+            self.current_btn["svg_aria_hidden"].append(attr_map.get("aria-hidden"))
+
+    def handle_endtag(self, tag):
+        if not self.in_selector:
+            return
+        if tag == "button" and self.current_btn is not None:
+            self.current_btn = None
+        if tag not in _VOID_HTML_TAGS:
+            self.depth -= 1
+            if self.depth == 0:
+                self.in_selector = False
+
+    def handle_data(self, data):
+        if not self.in_selector:
+            return
+        stripped = data.strip()
+        if stripped:
+            self.visible_text.append(stripped)
+
+
 def _strip_script_blocks(html_text: str) -> str:
     return re.sub(r"<script\b[^>]*>[\s\S]*?</script>", "", html_text, flags=re.IGNORECASE)
 
@@ -86,6 +172,11 @@ def _dump_dom(chrome_bin: str, html_path: Path) -> str:
         if k.lower() not in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
     }
     with tempfile.TemporaryDirectory(prefix="mts_chrome_", ignore_cleanup_errors=True) as profile_dir:
+        # Isolate POSIX home/XDG dirs per run so parallel headless Chromium instances never contend on ~/.config or ~/Downloads.
+        if os.name == "posix":
+            chrome_env["HOME"] = profile_dir
+            chrome_env["XDG_CONFIG_HOME"] = profile_dir
+            chrome_env["XDG_CACHE_HOME"] = profile_dir
         return subprocess.check_output(
             [
                 chrome_bin,
@@ -93,6 +184,9 @@ def _dump_dom(chrome_bin: str, html_path: Path) -> str:
                 "--disable-gpu",
                 "--no-sandbox",
                 "--no-proxy-server",
+                "--no-first-run",
+                "--disable-extensions",
+                "--disable-background-networking",
                 f"--user-data-dir={profile_dir}",
                 "--dump-dom",
                 html_path.as_uri(),
@@ -465,12 +559,42 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
         self.assertEqual(parsed["name"], "test-skill")
         self.assertEqual(parsed["description"], "First line of folded text.")
 
+    def _assert_theme_selector_markup(self, html: str, rel: str):
+        selector_parser = _ThemeSelectorParser()
+        selector_parser.feed(_strip_script_blocks(html))
+        self.assertTrue(selector_parser.found_selector, f"Missing #themeSelector in {rel}")
+        self.assertEqual(selector_parser.depth, 0, f"Unbalanced tags inside #themeSelector in {rel}")
+        self.assertEqual(selector_parser.selector_attrs.get("role"), "group")
+        self.assertEqual(selector_parser.selector_attrs.get("aria-label"), "Color theme")
+        self.assertEqual(selector_parser.visible_text, [], f"Theme selector must have zero visible text in {rel}")
+        self.assertEqual(
+            [b["attrs"].get("id") for b in selector_parser.buttons],
+            ["themeBtnLight", "themeBtnDark", "themeBtnSystem"],
+        )
+        self.assertEqual(
+            [b["attrs"].get("data-theme") for b in selector_parser.buttons],
+            ["light", "dark", "system"],
+        )
+        for btn in selector_parser.buttons:
+            self.assertNotIn("onclick", btn["attrs"])
+            self.assertEqual(btn["svg_count"], 1)
+            self.assertEqual(btn["svg_aria_hidden"], ["true"])
+            self.assertTrue(btn["attrs"].get("aria-label"))
+            self.assertTrue(btn["attrs"].get("title"))
+            self.assertIn("aria-pressed", btn["attrs"])
+
     def test_html_security_and_wcag_contracts(self):
+        raw_by_rel = {}
+        html_by_rel = {}
         for rel in self.HTML_FILES:
             with self.subTest(file=rel):
                 full = REPO_ROOT / rel
                 self.assertTrue(full.is_file(), f"Missing {rel}")
-                html = full.read_text(encoding="utf-8")
+                raw = full.read_bytes()
+                html = raw.decode("utf-8")
+                raw_by_rel[rel] = raw
+                html_by_rel[rel] = html
+
                 self.assertIn("<!DOCTYPE html>", html)
                 self.assertIn('http-equiv="Content-Security-Policy"', html)
                 self.assertIn("connect-src 'none'", html)
@@ -497,10 +621,19 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
                     len(re.findall(r"</script\s*>", html, flags=re.IGNORECASE)),
                     f"Unbalanced <script> tags in {rel}",
                 )
+                self.assertNotIn("theme-toggle-btn", html)
+                self.assertNotIn("toggleTheme(", html)
+                self.assertIn("prefers-color-scheme: dark", html)
+                styles = "\n".join(re.findall(r"<style\b[^>]*>([\s\S]*?)</style>", html, flags=re.IGNORECASE))
+                self.assertIsNone(
+                    re.search(r'(?<!:root)\[data-theme="(?:light|dark)"\]', styles),
+                    f"Unscoped [data-theme=...] CSS selector found in {rel}",
+                )
+                self._assert_theme_selector_markup(html, rel)
 
         self.assertEqual(
-            (REPO_ROOT / "dashboard.html").read_bytes(),
-            (REPO_ROOT / "examples" / "sample_meeting_dashboard.html").read_bytes(),
+            raw_by_rel["dashboard.html"],
+            raw_by_rel["examples/sample_meeting_dashboard.html"],
             "dashboard.html and examples/sample_meeting_dashboard.html must stay synchronized",
         )
 
@@ -511,7 +644,7 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
         self.assertIsNone(re.search(r"^##\s+.*Accolades", summary_md, flags=re.MULTILINE))
 
         # Verify sample dashboard accolades match examples/sample_meeting_transcript.txt verbatim.
-        dashboard_html = (REPO_ROOT / "dashboard.html").read_text(encoding="utf-8")
+        dashboard_html = html_by_rel["dashboard.html"]
         acc_match = re.search(r"accolades:\s*\{[\s\S]*?quotes:\s*\[([\s\S]*?)\]", dashboard_html)
         self.assertIsNotNone(acc_match, "dashboard.html must populate sample accolades")
         sample_quotes = [
@@ -523,6 +656,11 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
         for quote in sample_quotes:
             self.assertIn(quote, sample_transcript)
 
+    def _append_inline_probe(self, html: str, probe_js: str) -> str:
+        parts = html.rsplit("</script>", 1)
+        self.assertEqual(len(parts), 2, "Expected at least one </script> closing tag")
+        return f"{parts[0]}\n{probe_js}\n</script>{parts[1]}"
+
     def _inject_dashboard_probe(self, template_path: Path, data_var: str, payload: dict, probe_js: str) -> str:
         local_storage_blocker = (
             "<script>"
@@ -532,7 +670,9 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
             "});"
             "</script>"
         )
-        html = template_path.read_text(encoding="utf-8").replace("</head>", f"{local_storage_blocker}\n</head>", 1)
+        raw_html = template_path.read_text(encoding="utf-8")
+        self.assertIn("<head>", raw_html, f"Missing <head> in {template_path.name}")
+        html = raw_html.replace("<head>", f"<head>\n{local_storage_blocker}", 1)
         injected, repl = re.subn(
             rf"const {data_var} = \{{[\s\S]*?\n    \}};",
             lambda _: f"const {data_var} = {_safe_inline_json(payload)};",
@@ -540,7 +680,7 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
             count=1,
         )
         self.assertEqual(repl, 1, f"Failed to inject {data_var} into {template_path.name}")
-        return injected.replace("  </script>", f"{probe_js}\n  </script>", 1)
+        return self._append_inline_probe(injected, probe_js)
 
     def _build_adversarial_meeting_html(self) -> str:
         adversarial_meeting = {
@@ -578,10 +718,11 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
                 }
             ],
         }
-        probe_js = textwrap.dedent(r"""
-            window.addEventListener('DOMContentLoaded', () => {
-              toggleTheme();
-              document.body.setAttribute('data-theme-after-toggle', document.documentElement.getAttribute('data-theme') || '');
+        probe_js = (
+            "window.addEventListener('DOMContentLoaded', () => {\n"
+            + _THEME_PROBE_JS
+            + "\n"
+            + textwrap.dedent(r"""
               document.body.setAttribute('data-csv-check', sanitizeCsvCell(MEETING_DATA.actionItems[0].description));
               document.body.setAttribute('data-csv-cr', sanitizeCsvCell('a\rb'));
               document.body.setAttribute('data-md-esc', sanitizeMdCell('foo\\|bar\rbaz'));
@@ -622,7 +763,8 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
               document.body.setAttribute('data-acc-count', document.getElementById('accolades-count-text').textContent);
               document.body.setAttribute('data-acc-figcaptions', String(document.querySelectorAll('#accolades-list figcaption').length));
             });
-        """)
+            """)
+        )
         return self._inject_dashboard_probe(
             REPO_ROOT / "templates" / "meeting_dashboard_template.html",
             "MEETING_DATA",
@@ -658,16 +800,19 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
             ],
             "relationships": [],
         }
-        probe_js = textwrap.dedent("""
-            window.addEventListener('DOMContentLoaded', () => {
-              toggleTheme();
+        probe_js = (
+            "window.addEventListener('DOMContentLoaded', () => {\n"
+            + _THEME_PROBE_JS
+            + "\n"
+            + textwrap.dedent("""
               openInspector(PRESENTATION_DATA.segments[1], false);
               document.body.setAttribute('data-pres-untitled', document.getElementById('inspector-title').textContent);
               const mdBtn = document.getElementById('btn-export-md');
               exportChronologicalMarkdown(mdBtn);
               document.body.setAttribute('data-pres-export-status', mdBtn.getAttribute('data-export-status') || '');
             });
-        """)
+            """)
+        )
         return self._inject_dashboard_probe(
             REPO_ROOT / "templates" / "presentation_dashboard_template.html",
             "PRESENTATION_DATA",
@@ -675,8 +820,7 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
             probe_js,
         )
 
-    @staticmethod
-    def _build_sample_probe_html() -> str:
+    def _build_sample_probe_html(self) -> str:
         sample_meeting_html = (REPO_ROOT / "dashboard.html").read_text(encoding="utf-8")
         sample_probe = textwrap.dedent("""
             window.addEventListener('DOMContentLoaded', () => {
@@ -705,7 +849,21 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
               document.body.setAttribute('data-sample-acc-text', document.getElementById('accolades-list').textContent);
             });
         """)
-        return sample_meeting_html.replace("  </script>", f"{sample_probe}\n  </script>", 1)
+        return self._append_inline_probe(sample_meeting_html, sample_probe)
+
+    def _assert_theme_behavior(self, attrs: dict):
+        self.assertEqual(attrs.get("data-theme-selector-text"), "")
+        self.assertEqual(attrs.get("data-theme-init-pref"), "system")
+        self.assertEqual(attrs.get("data-theme-init-pressed"), "false,false,true")
+        self.assertEqual(attrs.get("data-theme-after-light"), "light")
+        self.assertEqual(attrs.get("data-theme-light-pressed"), "true,false,false")
+        self.assertEqual(attrs.get("data-grid-stroke-light"), "#E7E5E4")
+        self.assertEqual(attrs.get("data-theme-after-dark"), "dark")
+        self.assertEqual(attrs.get("data-theme-dark-pressed"), "false,true,false")
+        self.assertEqual(attrs.get("data-grid-stroke-dark"), "#292A30")
+        self.assertEqual(attrs.get("data-theme-after-system-pref"), "system")
+        self.assertEqual(attrs.get("data-theme-sys-dark"), "dark")
+        self.assertEqual(attrs.get("data-theme-sys-light"), "light")
 
     def _assert_meeting_xss_and_accolades(self, meeting_dom: str):
         rendered_meeting = _strip_script_blocks(meeting_dom)
@@ -716,7 +874,7 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
         self.assertNotIn("iframe", collector.non_script_tags)
         self.assertNotIn("javascript:alert(1)", rendered_meeting)
         self.assertIn("&lt;svg onload=", rendered_meeting)
-        self.assertEqual(attrs.get("data-theme-after-toggle"), "light")
+        self._assert_theme_behavior(attrs)
         self.assertEqual(attrs.get("data-csv-check"), "\"'=CMD|' /C calc'!A0\"")
         self.assertEqual(attrs.get("data-csv-cr"), '"a b"')
         self.assertEqual(attrs.get("data-md-esc"), "foo\\\\\\|bar baz")
@@ -740,6 +898,7 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
         self.assertNotIn("data-pwned", attrs)
         self.assertNotIn("iframe", collector.non_script_tags)
         self.assertNotIn("javascript:alert(1)", rendered_pres)
+        self._assert_theme_behavior(attrs)
         self.assertEqual(attrs.get("data-pres-untitled"), "#2 - Segment Detail")
         self.assertIn("Downloaded", attrs.get("data-pres-export-status", ""))
 
@@ -797,7 +956,6 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
             for alias, canonical in alias_to_canonical.items():
                 doms[alias] = doms[canonical]
 
-        # 1. Verify all 5 dashboards execute JS and render live SVG nodes outside <script>
         for rel in self.HTML_FILES:
             with self.subTest(rendered_file=rel):
                 rendered_dom = _strip_script_blocks(doms[rel])
@@ -805,7 +963,6 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
                 self.assertIn('id="graph-nodes-layer"', rendered_dom)
                 self.assertIn('class="node-group"', rendered_dom)
 
-        # 2-4. Verify adversarial Meeting/Presentation XSS & sample dashboard interactions
         self._assert_meeting_xss_and_accolades(doms["__adversarial_meeting__"])
         self._assert_presentation_xss(doms["__adversarial_pres__"])
         self._assert_sample_dashboard_interactions(doms["__sample_probe__"])

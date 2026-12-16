@@ -19,6 +19,10 @@ DEFAULT_MAX_INPUT_BYTES = 50 * 1024 * 1024
 MAX_ALLOWED_INPUT_BYTES = 1024 * 1024 * 1024
 _READ_CHUNK_BYTES = 65536
 
+_MAX_SPEAKER_NAME_LEN = 60
+_FORBIDDEN_SPEAKER_PUNCT = ":,;?!"
+_FORBIDDEN_SPEAKER_PUNCT_RE = re.compile(rf"[{_FORBIDDEN_SPEAKER_PUNCT}]")
+
 _VTT_SRT_TIME = r"(?:\d{1,2}:)?\d{1,2}:\d{2}[\.,]\d{3}"
 _SEG_TIME = r"\d{1,2}:\d{1,2}:\d{1,2}(?:\.\d+)?"
 _CLOCK_TIME = r"\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?"
@@ -35,9 +39,11 @@ _INLINE_TIMESTAMP_RE = re.compile(
     re.IGNORECASE,
 )
 # Inline diarized speaker + timestamp: "Jane Doe 00:00" or "Jane Doe 00:00: dialogue"
-# Group 1 is bounded to 60 chars and excludes punctuation disallowed in speaker names to avoid O(L^2) backtracking.
+# Group 1 is bounded to _MAX_SPEAKER_NAME_LEN chars and excludes forbidden speaker punctuation to avoid O(L^2) backtracking.
 _SPEAKER_INLINE_TIME_RE = re.compile(
-    rf"^([^:,;?!\s](?:[^:,;?!]{{0,58}}[^:,;?!\s])?)\s+{_CLOCK_TIME}(?::\s+(.*))?$",
+    rf"^([^{_FORBIDDEN_SPEAKER_PUNCT}\s]"
+    rf"(?:[^{_FORBIDDEN_SPEAKER_PUNCT}]{{0,{_MAX_SPEAKER_NAME_LEN - 2}}}[^{_FORBIDDEN_SPEAKER_PUNCT}\s])?)"
+    rf"\s+{_CLOCK_TIME}(?::\s+(.*))?$",
     re.IGNORECASE,
 )
 _VTT_HEADER_RE = re.compile(r"^WEBVTT(?:\s|$)")
@@ -45,7 +51,10 @@ _VTT_BLOCK_SKIP_RE = re.compile(r"^(?:NOTE|STYLE|REGION)(?:\s|$)")
 # Exclude "." from class tokens so repeated "\.[^>.\s]+" segments cannot overlap and backtrack exponentially.
 _VTT_VOICE_TAG_RE = re.compile(r"^<v(?:\.[^>.\s]+)*\s+([^>]+)>(.*)$")
 # Require whitespace or end-of-line after ":" so inline times ("10:02") and URLs never split.
-_SPEAKER_LINE_RE = re.compile(r"^([^\W\d_][\w\s\.\-'()]{0,60}?):(?:\s+(.*)|$)", re.UNICODE)
+_SPEAKER_LINE_RE = re.compile(
+    rf"^([^\W\d_][\w\s\.\-'()]{{0,{_MAX_SPEAKER_NAME_LEN}}}?):(?:\s+(.*)|$)",
+    re.UNICODE,
+)
 
 _NAME_PARTICLES = frozenset({
     "al", "bin", "da", "de", "del", "di", "du", "el", "ibn", "la", "las", "le", "los", "of", "van", "von",
@@ -56,21 +65,23 @@ def _is_ascii_digits(text: str) -> bool:
     return text.isascii() and text.isdigit()
 
 
+def _classify_cue_timestamp(line: str) -> Optional[str]:
+    if not line or not ("0" <= line[0] <= "9") or "->" not in line:
+        return None
+    if _VTT_SRT_TIMESTAMP_RE.match(line):
+        return "vtt_srt"
+    if _SEGMENTED_TIMESTAMP_RE.match(line):
+        return "segmented"
+    return None
+
+
 def _is_cue_timestamp(line: str) -> bool:
-    return bool(
-        line
-        and "0" <= line[0] <= "9"
-        and (_VTT_SRT_TIMESTAMP_RE.match(line) or _SEGMENTED_TIMESTAMP_RE.match(line))
-    )
-
-
-def _is_cue_index(line: str, next_line: str) -> bool:
-    return _is_ascii_digits(line) and _is_cue_timestamp(next_line)
+    return _classify_cue_timestamp(line) is not None
 
 
 def _is_speaker_name_candidate(text: str) -> bool:
     """Returns True if text looks like a bare speaker name rather than spoken prose."""
-    if not text or len(text) > 60 or ":" in text or any(ch in text for ch in ",;?!"):
+    if not text or len(text) > _MAX_SPEAKER_NAME_LEN or _FORBIDDEN_SPEAKER_PUNCT_RE.search(text):
         return False
     tokens = text.split()
     if not (1 <= len(tokens) <= 6) or not tokens[0][0].isalpha():
@@ -100,7 +111,11 @@ def _strip_vtt_voice_tag(line: str, in_vtt: bool) -> str:
 
 
 def _normalize_inline_speaker_time(line: str, next_line: str) -> Optional[str]:
-    if ":" not in line:
+    # Fast reject standard "Speaker: text" lines: the first ":" in a valid inline timestamp must be flanked by digits.
+    colon_idx = line.find(":")
+    if colon_idx < 3 or colon_idx + 2 >= len(line):
+        return None
+    if not (line[colon_idx - 1].isdecimal() and line[colon_idx + 1].isdecimal()):
         return None
     inline_time_match = _SPEAKER_INLINE_TIME_RE.match(line)
     if not inline_time_match:
@@ -117,83 +132,83 @@ def _normalize_inline_speaker_time(line: str, next_line: str) -> Optional[str]:
 
 
 def _iter_clean_vtt_srt_lines(content: str) -> Iterator[str]:
-    lines = [line.strip() for line in content.lstrip("\ufeff").splitlines()]
-    n = len(lines)
+    lines_iter = map(str.strip, content.lstrip("\ufeff").splitlines())
+    sentinel = object()
+    cur: object = next(lines_iter, sentinel)
+    while cur == "":
+        cur = next(lines_iter, sentinel)
+    if cur is sentinel:
+        return
+    nxt: object = next(lines_iter, sentinel)
+
+    def advance() -> None:
+        nonlocal cur, nxt
+        cur = nxt
+        nxt = next(lines_iter, sentinel) if cur is not sentinel else sentinel
+
     in_vtt = False
     in_vtt_header = False
     in_vtt_skip_block = False
     prev_blank = True
     after_segmented_ts = False
 
-    idx = 0
-    while idx < n and not lines[idx]:
-        idx += 1
-    if idx < n and _VTT_HEADER_RE.match(lines[idx]):
+    if _VTT_HEADER_RE.match(cur):  # type: ignore[arg-type]
         in_vtt = True
         in_vtt_header = True
         prev_blank = False
-        idx += 1
+        advance()
 
-    while idx < n:
-        stripped = lines[idx]
+    while cur is not sentinel:
+        stripped: str = cur  # type: ignore[assignment]
+        next_stripped: str = "" if nxt is sentinel else nxt  # type: ignore[assignment]
+        advance()
+
         if not stripped:
             in_vtt_header = False
             in_vtt_skip_block = False
             after_segmented_ts = False
             prev_blank = True
-            idx += 1
             continue
 
         if in_vtt_skip_block:
-            idx += 1
             continue
 
-        next_stripped = lines[idx + 1] if idx + 1 < n else ""
-
         if in_vtt_header:
-            if _is_cue_timestamp(stripped) or _is_cue_index(stripped, next_stripped):
+            if _is_cue_timestamp(stripped) or (_is_ascii_digits(stripped) and _is_cue_timestamp(next_stripped)):
                 in_vtt_header = False
             else:
-                idx += 1
                 continue
 
         if in_vtt and prev_blank and _VTT_BLOCK_SKIP_RE.match(stripped):
             in_vtt_skip_block = True
-            prev_blank = False
-            idx += 1
             continue
 
         prev_blank = False
 
         if "0" <= stripped[0] <= "9":
-            # Drop numeric cue indices only when immediately followed by a cue timestamp.
-            if _is_cue_index(stripped, next_stripped):
-                idx += 1
-                continue
-            if _VTT_SRT_TIMESTAMP_RE.match(stripped):
-                after_segmented_ts = False
-                idx += 1
-                continue
-            if _SEGMENTED_TIMESTAMP_RE.match(stripped):
-                after_segmented_ts = True
-                idx += 1
+            # Drop numeric cue indices only when immediately followed by a cue timestamp, skipping both lines at once.
+            if _is_ascii_digits(stripped):
+                next_ts_kind = _classify_cue_timestamp(next_stripped)
+                if next_ts_kind is not None:
+                    after_segmented_ts = next_ts_kind == "segmented"
+                    advance()
+                    continue
+            ts_kind = _classify_cue_timestamp(stripped)
+            if ts_kind is not None:
+                after_segmented_ts = ts_kind == "segmented"
                 continue
 
         stripped = _strip_vtt_voice_tag(stripped, in_vtt)
-        if not stripped:
-            idx += 1
-            continue
 
-        if "[" in stripped or "(" in stripped:
+        if ":" in stripped and ("[" in stripped or "(" in stripped):
             cleaned_line = _INLINE_TIMESTAMP_RE.sub("", stripped).strip()
         else:
             cleaned_line = stripped
         if not cleaned_line:
             after_segmented_ts = False
-            idx += 1
             continue
 
-        # Format 1.4: bare speaker line immediately after "H:M:S -> H:M:S" followed by dialogue.
+        # Bare speaker line immediately after a segmented timestamp ("H:M:S -> H:M:S") followed by dialogue.
         if after_segmented_ts:
             after_segmented_ts = False
             if (
@@ -202,10 +217,9 @@ def _iter_clean_vtt_srt_lines(content: str) -> Iterator[str]:
                 and _is_speaker_name_candidate(cleaned_line)
             ):
                 yield f"{cleaned_line}:"
-                idx += 1
                 continue
 
-        # Format 1.1: bare speaker line followed by standalone clock timestamp ("10:02 AM").
+        # Bare speaker line followed by a standalone clock timestamp ("10:02 AM").
         if (
             next_stripped
             and "0" <= next_stripped[0] <= "9"
@@ -213,18 +227,16 @@ def _iter_clean_vtt_srt_lines(content: str) -> Iterator[str]:
             and _is_speaker_name_candidate(cleaned_line)
         ):
             yield f"{cleaned_line}:"
-            idx += 2
+            advance()
             continue
 
-        # Format 1.5: speaker name with inline timestamp ("Jane Doe 00:00" or "Jane Doe 00:00: text").
+        # Speaker name with inline timestamp ("Jane Doe 00:00" or "Jane Doe 00:00: text").
         normalized_inline = _normalize_inline_speaker_time(cleaned_line, next_stripped)
         if normalized_inline is not None:
             yield normalized_inline
-            idx += 1
             continue
 
         yield cleaned_line
-        idx += 1
 
 
 def clean_vtt_srt(content: str) -> str:
@@ -241,13 +253,19 @@ def _consolidate_speaker_lines(lines: Iterable[str]) -> str:
     output_blocks: List[str] = []
     current_speaker: Optional[str] = None
     current_text: List[str] = []
+    # Maximum index of ":" after a 1-char initial plus _MAX_SPEAKER_NAME_LEN trailing chars.
+    colon_scan_end = _MAX_SPEAKER_NAME_LEN + 2
 
-    for raw_line in lines:
-        line = raw_line.strip()
+    for line in lines:
         if not line:
             continue
 
-        match = _SPEAKER_LINE_RE.match(line) if line.find(":", 1, 62) != -1 else None
+        colon_idx = line.find(":", 1, colon_scan_end)
+        match = (
+            _SPEAKER_LINE_RE.match(line)
+            if colon_idx != -1 and (colon_idx + 1 == len(line) or line[colon_idx + 1].isspace())
+            else None
+        )
         if not match:
             current_text.append(line)
             continue
@@ -271,7 +289,7 @@ def _consolidate_speaker_lines(lines: Iterable[str]) -> str:
 
 def consolidate_speaker_blocks(text: str) -> str:
     """Consolidates consecutive lines from the same speaker."""
-    return _consolidate_speaker_lines(text.lstrip("\ufeff").splitlines())
+    return _consolidate_speaker_lines(map(str.strip, text.lstrip("\ufeff").splitlines()))
 
 
 def clean_transcript(raw_text: str) -> str:
@@ -323,7 +341,8 @@ def _read_input_file(path: str, max_bytes: int) -> str:
     total = 0
     try:
         with _open_regular_file(path, max_bytes) as f:
-            while total <= max_bytes:
+            while True:
+                # Read up to max_bytes + 1 in bounded chunks to catch files that grow after fstat().
                 to_read = min(_READ_CHUNK_BYTES, (max_bytes + 1) - total)
                 chunk = f.read(to_read)
                 if not chunk:
@@ -336,6 +355,7 @@ def _read_input_file(path: str, max_bytes: int) -> str:
         _fail(f"Error reading {path}: {exc}")
 
     raw_bytes = b"".join(chunks)
+    # Release chunk buffers before UTF-8 decoding to lower peak memory on large transcripts.
     chunks.clear()
     return raw_bytes.decode("utf-8-sig", errors="replace")
 

@@ -31,18 +31,18 @@ Dashboards must execute reliably inside sandboxed browser iframes and standalone
 
 ## 3. Light and Dark Theme Specifications
 
-Every dashboard must support both light and dark color schemes with a persistent preference key (`dashboard_theme`) stored in `localStorage`.
+Every dashboard must support light, dark, and system-following color schemes with a persistent preference key (`dashboard_theme`: `light`, `dark`, or `system`, defaulting to `system`) stored in `localStorage`.
 
-- **Theme Switcher:** Provide a single plain-text toggle button (`#theme-toggle-btn`) in the header controls that displays `Light` while dark mode is active and `Dark` while light mode is active.
+- **Theme Selector (`#themeSelector`):** Provide a 3-way icon-only segmented button group (`#themeBtnLight`, `#themeBtnDark`, `#themeBtnSystem`) in the header controls using inline SVG sun, moon, and monitor icons with zero visible button text, `aria-label`/`title` tooltips, `aria-pressed` state, anti-FOUC initialization, and live `prefers-color-scheme` sync in `system` mode.
 - **Color Tokens (WCAG 2.2 AA `>= 4.5:1` Text Contrast):**
-  - **Light Mode (`[data-theme="light"]`):**
+  - **Light Mode (`:root[data-theme="light"]`):**
     - Base Background (`--bg-base`): `#FAFAF9`
     - Cards and Surfaces (`--bg-surface`): `#FFFFFF`
     - Borders and Chart Gridlines (`--border-color`, `--chart-grid`): `#E7E5E4` (`1px solid`, `6px` to `8px` border-radius)
     - Text Primary (`--text-primary`): `#1C1917`
     - Text Secondary (`--text-secondary`): `#57534E`
     - Accessible Accent Text (`--viz-teal-text`, `--viz-amber-text`, `--viz-indigo-text`, `--viz-emerald-text`, `--viz-rose-text`): `#0F766E`, `#B45309`, `#4338CA`, `#047857`, `#BE123C`
-  - **Dark Mode (`:root, [data-theme="dark"]`):**
+  - **Dark Mode (`:root, :root[data-theme="dark"]`):**
     - Base Background (`--bg-base`): `#0D0E11`
     - Cards and Surfaces (`--bg-surface`): `#16171D`
     - Borders and Chart Gridlines (`--border-color`, `--chart-grid`): `#292A30` (`1px solid`, `6px` to `8px` border-radius)
