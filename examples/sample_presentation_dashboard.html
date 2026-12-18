@@ -359,7 +359,8 @@
       flex-direction: column;
       gap: 1rem;
       transform: translateX(100%);
-      transition: transform 0.2s ease-out;
+      visibility: hidden;
+      transition: transform 0.2s ease-out, visibility 0.2s;
       position: absolute;
       right: 0;
       top: 0;
@@ -369,6 +370,7 @@
 
     .inspector-drawer.open {
       transform: translateX(0);
+      visibility: visible;
     }
 
     .inspector-header {
@@ -643,7 +645,7 @@
           </svg>
         </div>
 
-        <aside class="inspector-drawer" id="inspector-drawer" aria-label="Segment detail inspector" aria-hidden="true">
+        <aside class="inspector-drawer" id="inspector-drawer" aria-label="Segment detail inspector" aria-hidden="true" inert>
           <div class="inspector-header">
             <div>
               <h2 class="inspector-title" id="inspector-title">Segment Title</h2>
@@ -1050,9 +1052,10 @@
       });
 
       (relationships || []).forEach(rel => {
+        if (!rel) return;
         const fromNode = nodeMap.get(rel.from);
         const toNode = nodeMap.get(rel.to);
-        if (fromNode && toNode) {
+        if (fromNode && toNode && fromNode !== toNode) {
           links.push({
             from: fromNode,
             to: toNode,
@@ -1289,6 +1292,7 @@
       });
 
       viewport.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
         const hit = getNodeFromEvent(e);
         if (!hit) return;
         e.stopPropagation();
@@ -1305,7 +1309,10 @@
         const hit = getNodeFromEvent(e);
         if (!hit) return;
         e.stopPropagation();
-        if (graphState.hasDraggedMoved) return;
+        if (graphState.hasDraggedMoved) {
+          graphState.hasDraggedMoved = false;
+          return;
+        }
         graphState.lastFocusedNodeEl = hit.group;
         selectGraphNode(hit.node);
       });
@@ -1324,6 +1331,7 @@
       }, { passive: false });
 
       svg.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
         if (e.target !== svg && e.target.id !== 'graph-grid-bg' && e.target.id !== 'graph-viewport') {
           return;
         }
@@ -1538,6 +1546,7 @@
         document.getElementById('inspector-takeaway').textContent = seg.takeaway || '';
         drawer.classList.add('open');
         drawer.setAttribute('aria-hidden', 'false');
+        drawer.inert = false;
       }
       const closeBtn = document.getElementById('inspector-close-btn');
       if (moveFocus && closeBtn && graphState.lastFocusedNodeEl) closeBtn.focus();
@@ -1547,6 +1556,7 @@
       const drawer = document.getElementById('inspector-drawer');
       drawer.classList.remove('open');
       drawer.setAttribute('aria-hidden', 'true');
+      drawer.inert = true;
       graphState.activeInspectorItem = null;
       if (restoreFocus && graphState.lastFocusedNodeEl) {
         graphState.lastFocusedNodeEl.focus();
@@ -1582,6 +1592,14 @@
 
       if (firstMatch) {
         openInspector(firstMatch.segData, false);
+      } else {
+        const drawer = document.getElementById('inspector-drawer');
+        if (drawer) {
+          drawer.classList.remove('open');
+          drawer.setAttribute('aria-hidden', 'true');
+          drawer.inert = true;
+        }
+        graphState.activeInspectorItem = null;
       }
     }
 
@@ -1690,7 +1708,7 @@
       const lines = [
         `# Presentation Summary: ${sanitizeMdCell(presentation.presentationTitle)}`,
         '',
-        `**Date:** ${sanitizeMdCell(presentation.date)}  `,
+        `**Date:** ${sanitizeMdCell(resolveDisplayDate(presentation.date))}  `,
         `**Presenter(s):** ${(presentation.presenters || []).map(sanitizeMdCell).join(', ')}`,
         '',
         '---',

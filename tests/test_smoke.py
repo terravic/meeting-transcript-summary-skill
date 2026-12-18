@@ -152,7 +152,7 @@ def _safe_inline_json(obj) -> str:
 
 
 def _clean_cli_env(**overrides) -> dict:
-    env = {k: v for k, v in os.environ.items() if k != "CLEAN_TRANSCRIPT_MAX_BYTES"}
+    env = {k: v for k, v in os.environ.items() if k.upper() != "CLEAN_TRANSCRIPT_MAX_BYTES"}
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env.update(overrides)
@@ -235,6 +235,32 @@ class TestCleanTranscript(unittest.TestCase):
         self.assertIn("Jane Doe: Welcome everyone. Today we review Q3 goals.", cleaned)
         self.assertIn("John Smith: Latency dropped to 14ms. Throughput reached 65k QPS.", cleaned)
         self.assertEqual(clean_transcript.clean_transcript(cleaned), cleaned)
+
+    def test_vtt_non_numeric_cue_ids_and_voice_edge_cases(self):
+        uuid_vtt = (
+            "WEBVTT\n\n"
+            "e3b0c442-98fc-1c14-9afb-f4c8996fb924/12-0\n"
+            "00:00:01.000 --> 00:00:04.000\n"
+            "<v Jane Doe>First cue.</v>\n\n"
+            "cue-alpha\n"
+            "00:00:05.000 --> 00:00:08.000\n"
+            "<v   >Unattributed line.</v>\n"
+        )
+        cleaned_uuid = clean_transcript.clean_transcript(uuid_vtt)
+        self.assertNotIn("e3b0c442", cleaned_uuid)
+        self.assertNotIn("cue-alpha", cleaned_uuid)
+        self.assertEqual(cleaned_uuid, "Jane Doe: First cue. Unattributed line.")
+
+        headerless_vtt = (
+            "00:00:01.000 --> 00:00:04.000\n"
+            "<v Jane Doe>First part.\n"
+            "Second part.</v>\n\n"
+            "Jane Doe 00:05:\n"
+            "Third part.\n"
+        )
+        cleaned_headerless = clean_transcript.clean_transcript(headerless_vtt)
+        self.assertNotIn("</v>", cleaned_headerless)
+        self.assertEqual(cleaned_headerless, "Jane Doe: First part. Second part. Third part.")
 
     def test_srt_cleaning(self):
         raw_srt = (
@@ -342,7 +368,7 @@ class TestCleanTranscript(unittest.TestCase):
                 self.assertEqual(clean_transcript.clean_transcript(cleaned), cleaned)
 
     @staticmethod
-    def _run_clean_cli(*args, env=None, timeout=None, check=False):
+    def _run_clean_cli(*args, env=None, timeout=30, check=False):
         script_path = str(REPO_ROOT / "scripts" / "clean_transcript.py")
         return subprocess.run(
             [sys.executable, script_path, *args],
@@ -364,11 +390,20 @@ class TestCleanTranscript(unittest.TestCase):
             out_path = Path(tmpdir) / "cleaned.txt"
             self._run_clean_cli(sample_in, "--output", str(out_path), check=True)
             self.assertIn("Marcus Vance:", out_path.read_text(encoding="utf-8"))
+            self.assertEqual([p.name for p in Path(tmpdir).iterdir()], ["cleaned.txt"])
 
-            # Explicit empty/whitespace --output must fail closed and never dump to stdout.
+            # In-place atomic write (--output == input_file) succeeds and leaves no temp files behind.
+            inplace_path = Path(tmpdir) / "inplace.vtt"
+            inplace_path.write_text("WEBVTT\n\n1\n00:00:01.000 --> 00:00:02.000\nAlice: Done.\n", encoding="utf-8")
+            self._run_clean_cli(str(inplace_path), "--output", str(inplace_path), check=True)
+            self.assertEqual(inplace_path.read_text(encoding="utf-8"), "Alice: Done.\n")
+            self.assertEqual(sorted(p.name for p in Path(tmpdir).iterdir()), ["cleaned.txt", "inplace.vtt"])
+
+            # Explicit empty/whitespace --output must fail closed before reading input and never dump to stdout.
+            missing_in = str(Path(tmpdir) / "does_not_exist.txt")
             for bad_output in ("", "   "):
                 with self.subTest(bad_output=bad_output):
-                    bad_out_proc = self._run_clean_cli(sample_in, "--output", bad_output)
+                    bad_out_proc = self._run_clean_cli(missing_in, "--output", bad_output)
                     self.assertNotEqual(bad_out_proc.returncode, 0)
                     self.assertEqual(bad_out_proc.stdout, "")
                     self.assertIn("--output", bad_out_proc.stderr)
@@ -707,7 +742,9 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
                     "conclusion": "Done",
                 }
             ],
-            "relationships": [],
+            "relationships": [
+                {"from": "topic-1", "to": "topic-1", "label": "Self"},
+            ],
             "actionItems": [
                 {
                     "id": "act-1",
@@ -733,14 +770,25 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
               exportActionItemsMarkdown(mdBtn);
               document.body.setAttribute('data-md-export-status', mdBtn.getAttribute('data-export-status') || '');
               switchMainTab('graph', document.getElementById('tab-btn-graph'));
+              const drawer = document.getElementById('inspector-drawer');
+              document.body.setAttribute('data-drawer-init-inert', String(drawer.inert));
+              document.body.setAttribute('data-selfloop-edges', String(graphState.links.filter(l => !l.isRadial).length));
               const topicNode = graphState.nodes.find(n => !n.isRoot);
               if (topicNode && topicNode.domG) {
+                topicNode.domG.dispatchEvent(new MouseEvent('mousedown', { button: 2, bubbles: true }));
+                document.body.setAttribute('data-rclick-dragged', String(Boolean(graphState.draggedNode)));
+                document.getElementById('graph-svg').dispatchEvent(new MouseEvent('mousedown', { button: 2, bubbles: true }));
+                document.body.setAttribute('data-rclick-panning', String(graphState.isPanning));
                 graphState.lastFocusedNodeEl = topicNode.domG;
                 selectGraphNode(topicNode);
+                document.body.setAttribute('data-drawer-open-inert', String(drawer.inert));
               }
               const graphSearch = document.getElementById('graph-search-input');
               graphSearch.focus();
               filterGraphNodes('Topic');
+              filterGraphNodes('___no_match___');
+              document.body.setAttribute('data-drawer-nomatch-open', String(drawer.classList.contains('open')));
+              document.body.setAttribute('data-drawer-nomatch-inert', String(drawer.inert));
               filterGraphNodes('');
               document.body.setAttribute('data-active-after-clear', document.activeElement ? document.activeElement.id : '');
               const accBtn = document.getElementById('tab-btn-accolades');
@@ -752,6 +800,9 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
               renderAccolades({ targetName: 'Billy', quotes: [] });
               document.body.setAttribute('data-acc-empty-hidden', String(accBtn.hidden));
               document.body.setAttribute('data-acc-empty-text', document.getElementById('accolades-list').textContent.trim());
+              switchMainTab('accolades', accBtn);
+              renderAccolades(null);
+              document.body.setAttribute('data-acc-cleared-tab', document.querySelector('.tab-btn.active')?.id || '');
               renderAccolades({
                 targetName: '<img src=x onerror="document.body.dataset.pwned=\'a1\'">',
                 quotes: [
@@ -798,18 +849,36 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
                     "summary": "Omitted title check",
                 },
             ],
-            "relationships": [],
+            "relationships": [
+                {"from": "seg-1", "to": "seg-1", "label": "Self"},
+            ],
         }
         probe_js = (
             "window.addEventListener('DOMContentLoaded', () => {\n"
             + _THEME_PROBE_JS
             + "\n"
             + textwrap.dedent("""
+              const drawer = document.getElementById('inspector-drawer');
+              document.body.setAttribute('data-pres-drawer-init-inert', String(drawer.inert));
+              document.body.setAttribute('data-pres-selfloop-edges', String(graphState.links.filter(l => !l.isRadial).length));
               openInspector(PRESENTATION_DATA.segments[1], false);
               document.body.setAttribute('data-pres-untitled', document.getElementById('inspector-title').textContent);
+              filterGraphNodes('___no_match___');
+              document.body.setAttribute('data-pres-nomatch-open', String(drawer.classList.contains('open')));
+              document.body.setAttribute('data-pres-nomatch-inert', String(drawer.inert));
+              let exportedMd = '';
+              const origExport = exportTextArtifact;
+              exportTextArtifact = (text, filename, mimeType, btn) => {
+                exportedMd = text;
+                return origExport(text, filename, mimeType, btn);
+              };
+              const origDate = PRESENTATION_DATA.date;
+              PRESENTATION_DATA.date = 'YYYY-MM-DD';
               const mdBtn = document.getElementById('btn-export-md');
               exportChronologicalMarkdown(mdBtn);
+              PRESENTATION_DATA.date = origDate;
               document.body.setAttribute('data-pres-export-status', mdBtn.getAttribute('data-export-status') || '');
+              document.body.setAttribute('data-pres-export-has-placeholder', String(exportedMd.includes('YYYY-MM-DD')));
             });
             """)
         )
@@ -840,6 +909,12 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
               inspectFromMatrix('Sarah Lin');
               document.body.setAttribute('data-sarah-select', document.getElementById('action-owner-select').value);
               document.body.setAttribute('data-sarah-count', document.getElementById('action-count-text').textContent);
+              switchActionSubTab('kanban', document.getElementById('view-btn-kanban'));
+              document.getElementById('action-search-input').value = '___no_match___';
+              applyActionFilters();
+              document.getElementById('action-owner-select').value = 'David Chen';
+              applyActionFilters();
+              document.body.setAttribute('data-kanban-empty-text', document.getElementById('subview-kanban').textContent.trim());
               const accBtn = document.getElementById('tab-btn-accolades');
               switchMainTab('accolades', accBtn);
               document.body.setAttribute('data-sample-acc-hidden', String(accBtn.hidden));
@@ -880,11 +955,19 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
         self.assertEqual(attrs.get("data-md-esc"), "foo\\\\\\|bar baz")
         self.assertIn("Downloaded", attrs.get("data-csv-export-status", ""))
         self.assertIn("Downloaded", attrs.get("data-md-export-status", ""))
+        self.assertEqual(attrs.get("data-drawer-init-inert"), "true")
+        self.assertEqual(attrs.get("data-selfloop-edges"), "0")
+        self.assertEqual(attrs.get("data-rclick-dragged"), "false")
+        self.assertEqual(attrs.get("data-rclick-panning"), "false")
+        self.assertEqual(attrs.get("data-drawer-open-inert"), "false")
+        self.assertEqual(attrs.get("data-drawer-nomatch-open"), "false")
+        self.assertEqual(attrs.get("data-drawer-nomatch-inert"), "true")
         self.assertEqual(attrs.get("data-active-after-clear"), "graph-search-input")
         self.assertEqual(attrs.get("data-acc-hidden-default"), "true")
         self.assertEqual(attrs.get("data-tab-after-arrow"), "tab-btn-overview")
         self.assertEqual(attrs.get("data-acc-empty-hidden"), "false")
         self.assertEqual(attrs.get("data-acc-empty-text"), "There are no accolades for Billy.")
+        self.assertEqual(attrs.get("data-acc-cleared-tab"), "tab-btn-overview")
         self.assertEqual(attrs.get("data-acc-populated-hidden"), "false")
         self.assertEqual(attrs.get("data-acc-count"), "2 quotes")
         self.assertEqual(attrs.get("data-acc-figcaptions"), "1")
@@ -899,8 +982,13 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
         self.assertNotIn("iframe", collector.non_script_tags)
         self.assertNotIn("javascript:alert(1)", rendered_pres)
         self._assert_theme_behavior(attrs)
+        self.assertEqual(attrs.get("data-pres-drawer-init-inert"), "true")
+        self.assertEqual(attrs.get("data-pres-selfloop-edges"), "0")
         self.assertEqual(attrs.get("data-pres-untitled"), "#2 - Segment Detail")
+        self.assertEqual(attrs.get("data-pres-nomatch-open"), "false")
+        self.assertEqual(attrs.get("data-pres-nomatch-inert"), "true")
         self.assertIn("Downloaded", attrs.get("data-pres-export-status", ""))
+        self.assertEqual(attrs.get("data-pres-export-has-placeholder"), "false")
 
     def _assert_sample_dashboard_interactions(self, sample_dom: str):
         attrs = _collect_body_attrs(sample_dom).body_attrs
@@ -910,6 +998,7 @@ class TestSkillAndDashboardContracts(unittest.TestCase):
         self.assertIn("6 / 6", attrs.get("data-elena-count", ""))
         self.assertEqual(attrs.get("data-sarah-select"), "Sarah Lin")
         self.assertIn("1 / 6", attrs.get("data-sarah-count", ""))
+        self.assertEqual(attrs.get("data-kanban-empty-text"), "No action items matching filter.")
         self.assertEqual(attrs.get("data-sample-acc-hidden"), "false")
         self.assertEqual(attrs.get("data-sample-acc-active"), "true")
         self.assertEqual(attrs.get("data-sample-acc-heading"), "Accolades for Marcus Vance")

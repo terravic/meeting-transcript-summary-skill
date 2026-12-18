@@ -89,7 +89,7 @@ Container surfaces remain neutral and minimalist, while data visualizations (bar
 Before finalizing a generated dashboard, verify all criteria:
 1. Standalone `dashboard.html` includes a restrictive `Content-Security-Policy` meta tag and runs cleanly without external stylesheets, fonts, or scripts.
 2. Inline `<script>` JSON (`MEETING_DATA` / `PRESENTATION_DATA`) escapes `<` as `\u003c` (and `U+2028`/`U+2029`), dynamic transcript strings are escaped via `escapeHtml()`, and CSV/Markdown exports neutralize formula injection characters with offline download fallback.
-3. Theme switcher toggles cleanly between light and dark token sets via plain-text `Light` / `Dark` control, maintaining `>= 4.5:1` text contrast in both themes.
+3. Theme selector (`#themeSelector`) toggles cleanly between `light`, `dark`, and `system` modes via the 3-way icon-only segmented button group (`#themeBtnLight`, `#themeBtnDark`, `#themeBtnSystem`), maintaining `>= 4.5:1` text contrast in both light and dark themes.
 4. No multi-stop gradients, nested cards, routine non-critical badges, or decorative wireframe grids appear; critical states use explicit bracketed text tags.
 5. Tabs, filters, accordions, heatmap cells, and SVG graph nodes are fully operable via keyboard with visible `:focus-visible` indicators.
 6. All rendered strings match actual processed transcript data without ungrounded placeholders.

@@ -531,7 +531,8 @@
       flex-direction: column;
       gap: 1rem;
       transform: translateX(100%);
-      transition: transform 0.2s ease-out;
+      visibility: hidden;
+      transition: transform 0.2s ease-out, visibility 0.2s;
       position: absolute;
       right: 0;
       top: 0;
@@ -541,6 +542,7 @@
 
     .inspector-drawer.open {
       transform: translateX(0);
+      visibility: visible;
     }
 
     .inspector-header {
@@ -1084,7 +1086,7 @@
           </svg>
         </div>
 
-        <aside class="inspector-drawer" id="inspector-drawer" aria-label="Node detail inspector" aria-hidden="true">
+        <aside class="inspector-drawer" id="inspector-drawer" aria-label="Node detail inspector" aria-hidden="true" inert>
           <div class="inspector-header">
             <h2 class="inspector-title" id="inspector-title">Topic Detail</h2>
             <button type="button" class="ctrl-btn" id="inspector-close-btn" onclick="closeInspector()">Close</button>
@@ -1892,9 +1894,10 @@
       });
 
       (relationships || []).forEach(rel => {
+        if (!rel) return;
         const fromNode = nodeMap.get(rel.from);
         const toNode = nodeMap.get(rel.to);
-        if (fromNode && toNode) {
+        if (fromNode && toNode && fromNode !== toNode) {
           links.push({
             from: fromNode,
             to: toNode,
@@ -2129,6 +2132,7 @@
       });
 
       viewport.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
         const hit = getNodeFromEvent(e);
         if (!hit) return;
         e.stopPropagation();
@@ -2145,7 +2149,10 @@
         const hit = getNodeFromEvent(e);
         if (!hit) return;
         e.stopPropagation();
-        if (graphState.hasDraggedMoved) return;
+        if (graphState.hasDraggedMoved) {
+          graphState.hasDraggedMoved = false;
+          return;
+        }
         graphState.lastFocusedNodeEl = hit.group;
         selectGraphNode(hit.node);
       });
@@ -2164,6 +2171,7 @@
       }, { passive: false });
 
       svg.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
         if (e.target !== svg && e.target.id !== 'graph-grid-bg' && e.target.id !== 'graph-viewport') {
           return;
         }
@@ -2377,6 +2385,7 @@
         document.getElementById('inspector-conclusion').textContent = topic.conclusion || '';
         drawer.classList.add('open');
         drawer.setAttribute('aria-hidden', 'false');
+        drawer.inert = false;
       }
       const closeBtn = document.getElementById('inspector-close-btn');
       if (moveFocus && closeBtn && graphState.lastFocusedNodeEl) closeBtn.focus();
@@ -2386,6 +2395,7 @@
       const drawer = document.getElementById('inspector-drawer');
       drawer.classList.remove('open');
       drawer.setAttribute('aria-hidden', 'true');
+      drawer.inert = true;
       graphState.activeInspectorItem = null;
       if (restoreFocus && graphState.lastFocusedNodeEl) {
         graphState.lastFocusedNodeEl.focus();
@@ -2421,6 +2431,14 @@
 
       if (firstMatch) {
         openInspector(firstMatch.topicData, false);
+      } else {
+        const drawer = document.getElementById('inspector-drawer');
+        if (drawer) {
+          drawer.classList.remove('open');
+          drawer.setAttribute('aria-hidden', 'true');
+          drawer.inert = true;
+        }
+        graphState.activeInspectorItem = null;
       }
     }
 
@@ -2472,21 +2490,22 @@
       const container = document.getElementById('subview-kanban');
       if (!container) return;
 
-      const tasksByOwner = new Map();
-      actions.forEach(act => {
-        const list = tasksByOwner.get(act.assignee);
-        if (list) list.push(act);
-        else tasksByOwner.set(act.assignee, [act]);
-      });
-
-      const assignees = selectedOwner && selectedOwner !== ALL_OWNERS
-        ? [selectedOwner]
-        : Array.from(tasksByOwner.keys());
-
-      if (assignees.length === 0) {
+      if (actions.length === 0) {
         container.innerHTML = '<div class="bento-cell" style="color:var(--text-secondary);">No action items matching filter.</div>';
         return;
       }
+
+      const tasksByOwner = new Map();
+      actions.forEach(act => {
+        const ownerKey = act.assignee || UNASSIGNED_OWNER;
+        const list = tasksByOwner.get(ownerKey);
+        if (list) list.push(act);
+        else tasksByOwner.set(ownerKey, [act]);
+      });
+
+      const assignees = selectedOwner && selectedOwner !== ALL_OWNERS && tasksByOwner.has(selectedOwner)
+        ? [selectedOwner]
+        : Array.from(tasksByOwner.keys());
 
       container.innerHTML = assignees.map(owner => {
         const tasks = tasksByOwner.get(owner) || [];
@@ -2641,8 +2660,13 @@
 
       const targetName = accolades ? String(accolades.targetName || '').trim() : '';
       if (!targetName) {
+        const wasActive = tabBtn.classList.contains('active');
         tabBtn.hidden = true;
         tabPanel.hidden = true;
+        if (wasActive) {
+          const overviewBtn = document.getElementById('tab-btn-overview');
+          if (overviewBtn) switchMainTab('overview', overviewBtn);
+        }
         return;
       }
 

@@ -13,7 +13,8 @@ import os
 import re
 import stat
 import sys
-from typing import BinaryIO, Iterable, Iterator, List, NoReturn, Optional
+import tempfile
+from typing import BinaryIO, Iterable, Iterator, List, NoReturn, Optional, Tuple
 
 DEFAULT_MAX_INPUT_BYTES = 50 * 1024 * 1024
 MAX_ALLOWED_INPUT_BYTES = 1024 * 1024 * 1024
@@ -43,7 +44,7 @@ _INLINE_TIMESTAMP_RE = re.compile(
 _SPEAKER_INLINE_TIME_RE = re.compile(
     rf"^([^{_FORBIDDEN_SPEAKER_PUNCT}\s]"
     rf"(?:[^{_FORBIDDEN_SPEAKER_PUNCT}]{{0,{_MAX_SPEAKER_NAME_LEN - 2}}}[^{_FORBIDDEN_SPEAKER_PUNCT}\s])?)"
-    rf"\s+{_CLOCK_TIME}(?::\s+(.*))?$",
+    rf"\s+{_CLOCK_TIME}(?::(?:\s+(.*))?)?$",
     re.IGNORECASE,
 )
 _VTT_HEADER_RE = re.compile(r"^WEBVTT(?:\s|$)")
@@ -98,16 +99,21 @@ def _is_speaker_name_candidate(text: str) -> bool:
     return True
 
 
-def _strip_vtt_voice_tag(line: str, in_vtt: bool) -> str:
+def _strip_vtt_voice_tag(line: str, in_vtt: bool, in_vtt_voice: bool) -> Tuple[str, bool]:
     if line.startswith("<v"):
         v_match = _VTT_VOICE_TAG_RE.match(line)
         if v_match:
             speaker = v_match.group(1).strip()
-            rest = v_match.group(2).replace("</v>", "").strip()
-            return f"{speaker}: {rest}" if rest else f"{speaker}:"
-    if in_vtt and "</v>" in line:
-        return line.replace("</v>", "").strip()
-    return line
+            raw_rest = v_match.group(2)
+            has_close = "</v>" in raw_rest
+            rest = (raw_rest.replace("</v>", "") if has_close else raw_rest).strip()
+            next_in_voice = not has_close
+            if not speaker:
+                return rest, next_in_voice
+            return (f"{speaker}: {rest}" if rest else f"{speaker}:"), next_in_voice
+    if (in_vtt or in_vtt_voice) and "</v>" in line:
+        return line.replace("</v>", "").strip(), False
+    return line, in_vtt_voice
 
 
 def _normalize_inline_speaker_time(line: str, next_line: str) -> Optional[str]:
@@ -149,6 +155,7 @@ def _iter_clean_vtt_srt_lines(content: str) -> Iterator[str]:
     in_vtt = False
     in_vtt_header = False
     in_vtt_skip_block = False
+    in_vtt_voice = False
     prev_blank = True
     after_segmented_ts = False
 
@@ -166,6 +173,7 @@ def _iter_clean_vtt_srt_lines(content: str) -> Iterator[str]:
         if not stripped:
             in_vtt_header = False
             in_vtt_skip_block = False
+            in_vtt_voice = False
             after_segmented_ts = False
             prev_blank = True
             continue
@@ -179,9 +187,17 @@ def _iter_clean_vtt_srt_lines(content: str) -> Iterator[str]:
             else:
                 continue
 
-        if in_vtt and prev_blank and _VTT_BLOCK_SKIP_RE.match(stripped):
-            in_vtt_skip_block = True
-            continue
+        if in_vtt and prev_blank:
+            if _VTT_BLOCK_SKIP_RE.match(stripped):
+                in_vtt_skip_block = True
+                continue
+            # Per W3C WebVTT, a single line opening a cue block before a cue timing line is a cue identifier (e.g. UUID).
+            if "-->" not in stripped and _classify_cue_timestamp(next_stripped) == "vtt_srt":
+                after_segmented_ts = False
+                in_vtt_voice = False
+                prev_blank = False
+                advance()
+                continue
 
         prev_blank = False
 
@@ -191,14 +207,16 @@ def _iter_clean_vtt_srt_lines(content: str) -> Iterator[str]:
                 next_ts_kind = _classify_cue_timestamp(next_stripped)
                 if next_ts_kind is not None:
                     after_segmented_ts = next_ts_kind == "segmented"
+                    in_vtt_voice = False
                     advance()
                     continue
             ts_kind = _classify_cue_timestamp(stripped)
             if ts_kind is not None:
                 after_segmented_ts = ts_kind == "segmented"
+                in_vtt_voice = False
                 continue
 
-        stripped = _strip_vtt_voice_tag(stripped, in_vtt)
+        stripped, in_vtt_voice = _strip_vtt_voice_tag(stripped, in_vtt, in_vtt_voice)
 
         if ":" in stripped and ("[" in stripped or "(" in stripped):
             cleaned_line = _INLINE_TIMESTAMP_RE.sub("", stripped).strip()
@@ -360,6 +378,46 @@ def _read_input_file(path: str, max_bytes: int) -> str:
     return raw_bytes.decode("utf-8-sig", errors="replace")
 
 
+def _write_output_file(path: str, cleaned: str) -> None:
+    use_atomic = False
+    try:
+        st = os.lstat(path)
+        use_atomic = stat.S_ISREG(st.st_mode)
+    except FileNotFoundError:
+        use_atomic = True
+    except OSError:
+        use_atomic = False
+
+    if not use_atomic:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(cleaned)
+            f.write("\n")
+        return
+
+    parent_dir = os.path.dirname(os.path.abspath(path))
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent_dir,
+            prefix=".clean_transcript_",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+            tf.write(cleaned)
+            tf.write("\n")
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def main():
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -370,6 +428,9 @@ def main():
     parser.add_argument("--output", "-o", help="Path to write cleaned transcript", default=None)
     args = parser.parse_args()
 
+    if args.output is not None and not args.output.strip():
+        _fail("Error writing output: --output path must be non-empty")
+
     content = _read_input_file(args.input_file, _resolve_max_input_bytes())
     cleaned = clean_transcript(content)
 
@@ -377,12 +438,8 @@ def main():
         print(cleaned)
         return
 
-    if not args.output.strip():
-        _fail("Error writing output: --output path must be non-empty")
     try:
-        with open(args.output, "w", encoding="utf-8") as f:
-            f.write(cleaned)
-            f.write("\n")
+        _write_output_file(args.output, cleaned)
     except OSError as exc:
         _fail(f"Error writing to {args.output}: {exc}")
     print(f"Cleaned transcript written to {args.output}")

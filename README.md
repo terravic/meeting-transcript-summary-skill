@@ -187,7 +187,7 @@ Best when you want to filter tasks by owner, export tasks to CSV for a spreadshe
 Use the meeting-transcript-summary skill on the attached operations_review.vtt, build dashboard.
 ```
 
-**What you get:** The default 2-section Markdown summary plus a self-contained `dashboard.html` file you can open directly in any web browser (with `Executive Brief`, `Interactive Relationship Node Map`, filterable `Action Items`, and `Discussion Record` tabs, plus a `Light` / `Dark` theme switch).
+**What you get:** The default 2-section Markdown summary plus a self-contained `dashboard.html` file you can open directly in any web browser (with `Executive Brief`, `Interactive Relationship Node Map`, filterable `Action Items`, and `Discussion Record` tabs, plus a 3-way `Light` / `Dark` / `System` theme selector).
 
 #### Example 6: Summarizing a Company Town Hall, Training Webinar, or Lecture
 Best when one or more speakers present slides from start to finish without meeting action items.
