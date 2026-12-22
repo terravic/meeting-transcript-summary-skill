@@ -9,6 +9,10 @@ Usage:
 """
 
 import argparse
+import contextlib
+from enum import Enum
+import itertools
+import operator
 import os
 import re
 import stat
@@ -49,8 +53,8 @@ _SPEAKER_INLINE_TIME_RE = re.compile(
 )
 _VTT_HEADER_RE = re.compile(r"^WEBVTT(?:\s|$)")
 _VTT_BLOCK_SKIP_RE = re.compile(r"^(?:NOTE|STYLE|REGION)(?:\s|$)")
-# Exclude "." from class tokens so repeated "\.[^>.\s]+" segments cannot overlap and backtrack exponentially.
-_VTT_VOICE_TAG_RE = re.compile(r"^<v(?:\.[^>.\s]+)*\s+([^>]+)>(.*)$")
+# Exclude "." from class tokens and require optional speaker text to start with non-whitespace so neither segment can backtrack quadratically.
+_VTT_VOICE_TAG_RE = re.compile(r"^<v(?:\.[^>.\s]+)*\s+([^>\s][^>]*)?>(.*)$")
 # Require whitespace or end-of-line after ":" so inline times ("10:02") and URLs never split.
 _SPEAKER_LINE_RE = re.compile(
     rf"^([^\W\d_][\w\s\.\-'()]{{0,{_MAX_SPEAKER_NAME_LEN}}}?):(?:\s+(.*)|$)",
@@ -62,22 +66,69 @@ _NAME_PARTICLES = frozenset({
 })
 
 
+class _CueTimestampKind(Enum):
+    VTT_SRT = "vtt_srt"
+    SEGMENTED = "segmented"
+
+
+def _pairwise_fallback(iterable: Iterable[str]) -> Iterator[Tuple[str, str]]:
+    a, b = itertools.tee(iterable)
+    next(b, None)
+    return zip(a, b)
+
+
+_pairwise = getattr(itertools, "pairwise", _pairwise_fallback)
+
+
 def _is_ascii_digits(text: str) -> bool:
     return text.isascii() and text.isdigit()
 
 
-def _classify_cue_timestamp(line: str) -> Optional[str]:
+def _classify_cue_timestamp(line: str) -> Optional[_CueTimestampKind]:
     if not line or not ("0" <= line[0] <= "9") or "->" not in line:
         return None
     if _VTT_SRT_TIMESTAMP_RE.match(line):
-        return "vtt_srt"
+        return _CueTimestampKind.VTT_SRT
     if _SEGMENTED_TIMESTAMP_RE.match(line):
-        return "segmented"
+        return _CueTimestampKind.SEGMENTED
     return None
 
 
 def _is_cue_timestamp(line: str) -> bool:
     return _classify_cue_timestamp(line) is not None
+
+
+def _match_cue_boundary(
+    line: str, next_line: str, *, allow_vtt_cue_id: bool
+) -> Optional[Tuple[_CueTimestampKind, bool]]:
+    """Matches a cue timestamp or cue-identifier/index + timestamp pair.
+
+    Returns ``(timestamp_kind, consumed_next_line)`` or ``None``.
+    """
+    if not line:
+        return None
+
+    # Per W3C WebVTT, a single line opening a cue block before a cue timing line is a cue identifier (e.g. UUID).
+    if (
+        allow_vtt_cue_id
+        and "-->" not in line
+        and _classify_cue_timestamp(next_line) is _CueTimestampKind.VTT_SRT
+    ):
+        return _CueTimestampKind.VTT_SRT, True
+
+    if not ("0" <= line[0] <= "9"):
+        return None
+
+    # Drop numeric cue indices only when immediately followed by a cue timestamp, skipping both lines at once.
+    if _is_ascii_digits(line):
+        next_ts_kind = _classify_cue_timestamp(next_line)
+        return (next_ts_kind, True) if next_ts_kind is not None else None
+
+    ts_kind = _classify_cue_timestamp(line)
+    if ts_kind is not None:
+        return ts_kind, False
+
+    return None
 
 
 def _is_speaker_name_candidate(text: str) -> bool:
@@ -99,21 +150,21 @@ def _is_speaker_name_candidate(text: str) -> bool:
     return True
 
 
-def _strip_vtt_voice_tag(line: str, in_vtt: bool, in_vtt_voice: bool) -> Tuple[str, bool]:
-    if line.startswith("<v"):
-        v_match = _VTT_VOICE_TAG_RE.match(line)
-        if v_match:
-            speaker = v_match.group(1).strip()
-            raw_rest = v_match.group(2)
-            has_close = "</v>" in raw_rest
-            rest = (raw_rest.replace("</v>", "") if has_close else raw_rest).strip()
-            next_in_voice = not has_close
-            if not speaker:
-                return rest, next_in_voice
-            return (f"{speaker}: {rest}" if rest else f"{speaker}:"), next_in_voice
-    if (in_vtt or in_vtt_voice) and "</v>" in line:
-        return line.replace("</v>", "").strip(), False
-    return line, in_vtt_voice
+def _strip_vtt_voice_tag(line: str, *, in_vtt: bool, in_vtt_voice: bool) -> Tuple[str, bool]:
+    v_match = _VTT_VOICE_TAG_RE.match(line) if line.startswith("<v") and ">" in line else None
+    if not v_match:
+        if (in_vtt or in_vtt_voice) and "</v>" in line:
+            return line.replace("</v>", "").strip(), False
+        return line, in_vtt_voice
+
+    speaker = (v_match.group(1) or "").strip()
+    raw_rest = v_match.group(2)
+    has_close = "</v>" in raw_rest
+    rest = (raw_rest.replace("</v>", "") if has_close else raw_rest).strip()
+    next_in_voice = not has_close
+    if not speaker:
+        return rest, next_in_voice
+    return (f"{speaker}: {rest}" if rest else f"{speaker}:"), next_in_voice
 
 
 def _normalize_inline_speaker_time(line: str, next_line: str) -> Optional[str]:
@@ -137,39 +188,62 @@ def _normalize_inline_speaker_time(line: str, next_line: str) -> Optional[str]:
     return None
 
 
+def _normalize_speaker_line(
+    line: str, next_line: str, *, after_segmented_ts: bool
+) -> Tuple[str, bool]:
+    """Normalizes bare or inline-timestamped speaker lines into 'Speaker:' form.
+
+    Returns ``(normalized_line, consumed_next_line)``.
+    """
+    # Bare speaker line immediately after a segmented timestamp ("H:M:S -> H:M:S") followed by dialogue.
+    if (
+        after_segmented_ts
+        and next_line
+        and not _is_cue_timestamp(next_line)
+        and _is_speaker_name_candidate(line)
+    ):
+        return f"{line}:", False
+
+    # Bare speaker line followed by a standalone clock timestamp ("10:02 AM").
+    if (
+        next_line
+        and "0" <= next_line[0] <= "9"
+        and _STANDALONE_CLOCK_RE.match(next_line)
+        and _is_speaker_name_candidate(line)
+    ):
+        return f"{line}:", True
+
+    # Speaker name with inline timestamp ("Jane Doe 00:00" or "Jane Doe 00:00: text").
+    normalized_inline = _normalize_inline_speaker_time(line, next_line)
+    if normalized_inline is not None:
+        return normalized_inline, False
+
+    return line, False
+
+
 def _iter_clean_vtt_srt_lines(content: str) -> Iterator[str]:
-    lines_iter = map(str.strip, content.lstrip("\ufeff").splitlines())
-    sentinel = object()
-    cur: object = next(lines_iter, sentinel)
-    while cur == "":
-        cur = next(lines_iter, sentinel)
-    if cur is sentinel:
+    lines_iter = itertools.dropwhile(
+        operator.not_, map(str.strip, content.lstrip("\ufeff").splitlines())
+    )
+    first_line = next(lines_iter, None)
+    if first_line is None:
         return
-    nxt: object = next(lines_iter, sentinel)
 
-    def advance() -> None:
-        nonlocal cur, nxt
-        cur = nxt
-        nxt = next(lines_iter, sentinel) if cur is not sentinel else sentinel
-
-    in_vtt = False
-    in_vtt_header = False
+    in_vtt = bool(_VTT_HEADER_RE.match(first_line))
+    in_vtt_header = in_vtt
     in_vtt_skip_block = False
     in_vtt_voice = False
-    prev_blank = True
+    prev_blank = False
     after_segmented_ts = False
 
-    if _VTT_HEADER_RE.match(cur):  # type: ignore[arg-type]
-        in_vtt = True
-        in_vtt_header = True
-        prev_blank = False
-        advance()
+    remaining = (
+        itertools.chain(lines_iter, ("",))
+        if in_vtt
+        else itertools.chain((first_line,), lines_iter, ("",))
+    )
+    pairs = _pairwise(remaining)
 
-    while cur is not sentinel:
-        stripped: str = cur  # type: ignore[assignment]
-        next_stripped: str = "" if nxt is sentinel else nxt  # type: ignore[assignment]
-        advance()
-
+    for stripped, next_stripped in pairs:
         if not stripped:
             in_vtt_header = False
             in_vtt_skip_block = False
@@ -182,41 +256,36 @@ def _iter_clean_vtt_srt_lines(content: str) -> Iterator[str]:
             continue
 
         if in_vtt_header:
-            if _is_cue_timestamp(stripped) or (_is_ascii_digits(stripped) and _is_cue_timestamp(next_stripped)):
-                in_vtt_header = False
-            else:
+            if not (
+                _is_cue_timestamp(stripped)
+                or (_is_ascii_digits(stripped) and _is_cue_timestamp(next_stripped))
+            ):
                 continue
+            in_vtt_header = False
 
-        if in_vtt and prev_blank:
-            if _VTT_BLOCK_SKIP_RE.match(stripped):
-                in_vtt_skip_block = True
-                continue
-            # Per W3C WebVTT, a single line opening a cue block before a cue timing line is a cue identifier (e.g. UUID).
-            if "-->" not in stripped and _classify_cue_timestamp(next_stripped) == "vtt_srt":
-                after_segmented_ts = False
-                in_vtt_voice = False
-                prev_blank = False
-                advance()
-                continue
+        if in_vtt and prev_blank and _VTT_BLOCK_SKIP_RE.match(stripped):
+            in_vtt_skip_block = True
+            continue
 
+        allow_vtt_cue_id = in_vtt and prev_blank
         prev_blank = False
 
-        if "0" <= stripped[0] <= "9":
-            # Drop numeric cue indices only when immediately followed by a cue timestamp, skipping both lines at once.
-            if _is_ascii_digits(stripped):
-                next_ts_kind = _classify_cue_timestamp(next_stripped)
-                if next_ts_kind is not None:
-                    after_segmented_ts = next_ts_kind == "segmented"
-                    in_vtt_voice = False
-                    advance()
-                    continue
-            ts_kind = _classify_cue_timestamp(stripped)
-            if ts_kind is not None:
-                after_segmented_ts = ts_kind == "segmented"
+        if allow_vtt_cue_id or "0" <= stripped[0] <= "9":
+            cue_boundary = _match_cue_boundary(
+                stripped, next_stripped, allow_vtt_cue_id=allow_vtt_cue_id
+            )
+            if cue_boundary is not None:
+                ts_kind, consumed_next = cue_boundary
+                after_segmented_ts = ts_kind is _CueTimestampKind.SEGMENTED
                 in_vtt_voice = False
+                if consumed_next:
+                    next(pairs, None)
                 continue
 
-        stripped, in_vtt_voice = _strip_vtt_voice_tag(stripped, in_vtt, in_vtt_voice)
+        if "<" in stripped:
+            stripped, in_vtt_voice = _strip_vtt_voice_tag(
+                stripped, in_vtt=in_vtt, in_vtt_voice=in_vtt_voice
+            )
 
         if ":" in stripped and ("[" in stripped or "(" in stripped):
             cleaned_line = _INLINE_TIMESTAMP_RE.sub("", stripped).strip()
@@ -226,35 +295,13 @@ def _iter_clean_vtt_srt_lines(content: str) -> Iterator[str]:
             after_segmented_ts = False
             continue
 
-        # Bare speaker line immediately after a segmented timestamp ("H:M:S -> H:M:S") followed by dialogue.
-        if after_segmented_ts:
-            after_segmented_ts = False
-            if (
-                next_stripped
-                and not _is_cue_timestamp(next_stripped)
-                and _is_speaker_name_candidate(cleaned_line)
-            ):
-                yield f"{cleaned_line}:"
-                continue
-
-        # Bare speaker line followed by a standalone clock timestamp ("10:02 AM").
-        if (
-            next_stripped
-            and "0" <= next_stripped[0] <= "9"
-            and _STANDALONE_CLOCK_RE.match(next_stripped)
-            and _is_speaker_name_candidate(cleaned_line)
-        ):
-            yield f"{cleaned_line}:"
-            advance()
-            continue
-
-        # Speaker name with inline timestamp ("Jane Doe 00:00" or "Jane Doe 00:00: text").
-        normalized_inline = _normalize_inline_speaker_time(cleaned_line, next_stripped)
-        if normalized_inline is not None:
-            yield normalized_inline
-            continue
-
-        yield cleaned_line
+        normalized_line, consumed_next = _normalize_speaker_line(
+            cleaned_line, next_stripped, after_segmented_ts=after_segmented_ts
+        )
+        after_segmented_ts = False
+        if consumed_next:
+            next(pairs, None)
+        yield normalized_line
 
 
 def clean_vtt_srt(content: str) -> str:
@@ -378,21 +425,85 @@ def _read_input_file(path: str, max_bytes: int) -> str:
     return raw_bytes.decode("utf-8-sig", errors="replace")
 
 
+def _get_posix_devnull_stat() -> Optional[os.stat_result]:
+    try:
+        st = os.stat(os.devnull)
+    except OSError:
+        return None
+    return st if stat.S_ISCHR(st.st_mode) else None
+
+
+def _is_null_device_stat(st: os.stat_result, devnull_st: Optional[os.stat_result]) -> bool:
+    if devnull_st is None or not (stat.S_ISCHR(st.st_mode) and stat.S_ISCHR(devnull_st.st_mode)):
+        return False
+    return os.path.samestat(st, devnull_st) or (
+        st.st_rdev != 0 and st.st_rdev == devnull_st.st_rdev
+    )
+
+
+def _is_windows_null_path(path: str) -> bool:
+    return os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(os.devnull))
+
+
+def _write_null_device(
+    path: str, cleaned: str, *, devnull_st: Optional[os.stat_result] = None
+) -> None:
+    if os.name == "nt":
+        if not _is_windows_null_path(path):
+            raise OSError(f"Output path is not {os.devnull}: {path}")
+    elif os.name == "posix":
+        if devnull_st is None:
+            devnull_st = _get_posix_devnull_stat()
+        if devnull_st is None:
+            raise OSError(f"Unable to verify null device {os.devnull}")
+    else:
+        raise OSError(f"Output path must be a regular file: {path}")
+
+    # Open without O_CREAT/O_TRUNC and with O_NOFOLLOW|O_NONBLOCK|O_NOCTTY so a raced symlink, regular file, FIFO, or TTY fails closed.
+    nonblock_flag = getattr(os, "O_NONBLOCK", 0)
+    open_flags = (
+        os.O_WRONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | nonblock_flag
+        | getattr(os, "O_NOCTTY", 0)
+    )
+    fd = os.open(path, open_flags)
+    try:
+        fd_st = os.fstat(fd)
+        is_valid_null = (
+            _is_null_device_stat(fd_st, devnull_st)
+            if os.name == "posix"
+            else stat.S_ISCHR(fd_st.st_mode)
+        )
+        if not is_valid_null:
+            raise OSError(f"Output path is not {os.devnull}: {path}")
+        if nonblock_flag and hasattr(os, "set_blocking"):
+            os.set_blocking(fd, True)
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(cleaned)
+        f.write("\n")
+
+
 def _write_output_file(path: str, cleaned: str) -> None:
-    use_atomic = False
     try:
         st = os.lstat(path)
-        use_atomic = stat.S_ISREG(st.st_mode)
     except FileNotFoundError:
-        use_atomic = True
-    except OSError:
-        use_atomic = False
+        st = None
 
-    if not use_atomic:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(cleaned)
-            f.write("\n")
-        return
+    if st is not None and not stat.S_ISREG(st.st_mode):
+        if stat.S_ISCHR(st.st_mode):
+            if os.name == "posix":
+                devnull_st = _get_posix_devnull_stat()
+                if _is_null_device_stat(st, devnull_st):
+                    _write_null_device(path, cleaned, devnull_st=devnull_st)
+                    return
+            elif os.name == "nt" and _is_windows_null_path(path):
+                _write_null_device(path, cleaned)
+                return
+        raise OSError(f"Output path must be a regular file or {os.devnull}: {path}")
 
     parent_dir = os.path.dirname(os.path.abspath(path))
     tmp_path: Optional[str] = None
@@ -409,13 +520,11 @@ def _write_output_file(path: str, cleaned: str) -> None:
             tf.write(cleaned)
             tf.write("\n")
         os.replace(tmp_path, path)
-        tmp_path = None
-    finally:
+    except BaseException:
         if tmp_path is not None:
-            try:
+            with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
-            except OSError:
-                pass
+        raise
 
 
 def main():

@@ -13,6 +13,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
@@ -291,6 +292,8 @@ class TestCleanTranscript(unittest.TestCase):
 
     def test_spoken_lines_and_documented_formats_idempotent(self):
         # Spoken dialogue lines starting with NOTE/STYLE/numbers and pathological lines must stay fast & intact.
+        unclosed_voice_tag = "<v" + " " * 20_000 + "a"
+        self.assertIsNone(clean_transcript._VTT_VOICE_TAG_RE.match(unclosed_voice_tag))
         spoken_plain = (
             "NOTES on Q3 rollout are finalized.\n"
             "STYLE guide must be followed.\n"
@@ -298,6 +301,7 @@ class TestCleanTranscript(unittest.TestCase):
             "²\n"
             "Let's meet at 10:00\n"
             "<v" + ".cls" * 40 + " malformed\n"
+            + unclosed_voice_tag + "\n"
             "a" + " " * 2000 + "b\n"
         )
         cleaned_spoken = clean_transcript.clean_transcript(spoken_plain)
@@ -306,6 +310,7 @@ class TestCleanTranscript(unittest.TestCase):
         self.assertIn("42", cleaned_spoken)
         self.assertIn("²", cleaned_spoken)
         self.assertIn("Let's meet at 10:00", cleaned_spoken)
+        self.assertIn(unclosed_voice_tag, cleaned_spoken)
         self.assertEqual(clean_transcript.clean_transcript(cleaned_spoken), cleaned_spoken)
 
         format_cases = [
@@ -366,6 +371,77 @@ class TestCleanTranscript(unittest.TestCase):
                 cleaned = clean_transcript.clean_transcript(raw_input)
                 self.assertEqual(cleaned, expected)
                 self.assertEqual(clean_transcript.clean_transcript(cleaned), cleaned)
+
+    def test_vtt_srt_boundary_paths_and_helpers(self):
+        boundary_cases = [
+            ("empty", "", ""),
+            ("whitespace_only", "   \n\t\n  ", ""),
+            ("bom_whitespace_only", "\ufeff   \n", ""),
+            ("header_only_vtt", "WEBVTT\n", ""),
+            ("header_metadata_only_vtt", "WEBVTT\nKind: captions\n", ""),
+            (
+                "vtt_header_without_blank_line_timestamp",
+                "WEBVTT\nKind: captions\n00:00:01.000 --> 00:00:02.000\nAlice: Hi.\n",
+                "Alice: Hi.",
+            ),
+            (
+                "vtt_header_without_blank_line_index_and_timestamp",
+                "WEBVTT\nKind: captions\n1\n00:00:01.000 --> 00:00:02.000\nAlice: Hi.\n",
+                "Alice: Hi.",
+            ),
+            (
+                "eof_vtt_cue_id_and_timestamp",
+                (
+                    "WEBVTT\n\n"
+                    "1\n00:00:01.000 --> 00:00:02.000\nAlice: Done.\n\n"
+                    "cue-eof\n00:00:03.000 --> 00:00:04.000\n"
+                ),
+                "Alice: Done.",
+            ),
+            (
+                "eof_srt_numeric_index_and_timestamp",
+                (
+                    "1\n00:00:01,000 --> 00:00:02,000\nAlice: Done.\n\n"
+                    "2\n00:00:03,000 --> 00:00:04,000\n"
+                ),
+                "Alice: Done.",
+            ),
+            (
+                "eof_bare_speaker_and_clock",
+                "Alice\n10:02 AM\nHello.\n\nBob\n10:03 AM\n",
+                "Alice: Hello.",
+            ),
+        ]
+        for label, raw_input, expected in boundary_cases:
+            with self.subTest(boundary=label):
+                self.assertEqual(clean_transcript.clean_transcript(raw_input), expected)
+
+        self.assertEqual(
+            clean_transcript.clean_vtt_srt("Alice\n10:02 AM\nHello.\n\nBob\n10:03 AM\n"),
+            "Alice:\nHello.\nBob:",
+        )
+
+        # Direct helper boundary checks: empty line safety and numeric non-cue fast-exit.
+        self.assertIsNone(
+            clean_transcript._match_cue_boundary(
+                "", "00:00:01.000 --> 00:00:02.000", allow_vtt_cue_id=True
+            )
+        )
+        self.assertIsNone(
+            clean_transcript._match_cue_boundary("", "hello", allow_vtt_cue_id=False)
+        )
+        self.assertIsNone(
+            clean_transcript._match_cue_boundary("42", "hello", allow_vtt_cue_id=False)
+        )
+
+        # Fallback pairwise helper preserves Python <3.10 lookahead and skip semantics.
+        self.assertEqual(list(clean_transcript._pairwise_fallback([])), [])
+        self.assertEqual(list(clean_transcript._pairwise_fallback(["only"])), [])
+        pairs = clean_transcript._pairwise_fallback(["a", "b", "c", "d"])
+        self.assertEqual(next(pairs), ("a", "b"))
+        self.assertEqual(next(pairs, None), ("b", "c"))
+        self.assertEqual(next(pairs), ("c", "d"))
+        self.assertIsNone(next(pairs, None))
 
     @staticmethod
     def _run_clean_cli(*args, env=None, timeout=30, check=False):
@@ -481,12 +557,138 @@ class TestCleanTranscript(unittest.TestCase):
             self.assertNotEqual(missing.returncode, 0)
             self.assertIn("Error reading", missing.stderr)
 
+            devnull_proc = self._run_clean_cli(str(small_path), "--output", os.devnull)
+            self.assertEqual(devnull_proc.returncode, 0, devnull_proc.stderr)
+
+            dir_out_proc = self._run_clean_cli(str(small_path), "--output", tmpdir)
+            self.assertNotEqual(dir_out_proc.returncode, 0)
+            self.assertIn("Error writing", dir_out_proc.stderr)
+
+            if os.name == "posix" and Path("/dev/zero").exists():
+                devzero_proc = self._run_clean_cli(str(small_path), "--output", "/dev/zero")
+                self.assertNotEqual(devzero_proc.returncode, 0)
+                self.assertIn("Error writing", devzero_proc.stderr)
+
+            if hasattr(os, "symlink"):
+                target_file = Path(tmpdir) / "target.txt"
+                target_file.write_text("original\n", encoding="utf-8")
+                existing_link = Path(tmpdir) / "existing_link.txt"
+                try:
+                    os.symlink(target_file, existing_link)
+                except NotImplementedError:
+                    existing_link = None
+                except OSError as exc:
+                    if getattr(exc, "winerror", None) != 1314:
+                        raise
+                    existing_link = None
+
+                if existing_link is not None:
+                    existing_link_proc = self._run_clean_cli(
+                        str(small_path), "--output", str(existing_link)
+                    )
+                    self.assertNotEqual(existing_link_proc.returncode, 0)
+                    self.assertIn("Error writing", existing_link_proc.stderr)
+                    self.assertEqual(target_file.read_text(encoding="utf-8"), "original\n")
+
+                    dangling_target = Path(tmpdir) / "dangling_target.txt"
+                    dangling_link = Path(tmpdir) / "dangling_link.txt"
+                    os.symlink(dangling_target, dangling_link)
+                    dangling_link_proc = self._run_clean_cli(
+                        str(small_path), "--output", str(dangling_link)
+                    )
+                    self.assertNotEqual(dangling_link_proc.returncode, 0)
+                    self.assertIn("Error writing", dangling_link_proc.stderr)
+                    self.assertFalse(dangling_target.exists())
+
             if hasattr(os, "mkfifo"):
                 fifo_path = Path(tmpdir) / "pipe.vtt"
                 os.mkfifo(fifo_path)
                 fifo_proc = self._run_clean_cli(str(fifo_path), timeout=5)
                 self.assertNotEqual(fifo_proc.returncode, 0)
                 self.assertIn("not a regular file", fifo_proc.stderr)
+
+                fifo_out_proc = self._run_clean_cli(
+                    str(small_path), "--output", str(fifo_path), timeout=5
+                )
+                self.assertNotEqual(fifo_out_proc.returncode, 0)
+                self.assertIn("Error writing", fifo_out_proc.stderr)
+
+    def test_write_null_device_toctou_invariants(self):
+        # Happy path: os.devnull succeeds cleanly.
+        clean_transcript._write_null_device(os.devnull, "Alice: Hello.")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Regular file must fail closed without truncating existing contents and close fd on POSIX.
+            reg_file = Path(tmpdir) / "regular.txt"
+            reg_file.write_text("keep intact\n", encoding="utf-8")
+            with mock.patch.object(os, "close", wraps=os.close) as close_spy:
+                with self.assertRaises(OSError):
+                    clean_transcript._write_null_device(str(reg_file), "overwritten")
+            self.assertEqual(reg_file.read_text(encoding="utf-8"), "keep intact\n")
+            if os.name == "posix":
+                close_spy.assert_called_once()
+
+            # Symlinks (both to regular files and to os.devnull) must fail closed via O_NOFOLLOW / path check.
+            if hasattr(os, "symlink"):
+                reg_link = Path(tmpdir) / "reg_link.txt"
+                try:
+                    os.symlink(reg_file, reg_link)
+                except NotImplementedError:
+                    reg_link = None
+                except OSError as exc:
+                    if getattr(exc, "winerror", None) != 1314:
+                        raise
+                    reg_link = None
+
+                if reg_link is not None:
+                    with self.assertRaises(OSError):
+                        clean_transcript._write_null_device(str(reg_link), "overwritten")
+                    self.assertEqual(reg_file.read_text(encoding="utf-8"), "keep intact\n")
+
+                    devnull_link = Path(tmpdir) / "devnull_link"
+                    os.symlink(os.devnull, devnull_link)
+                    with self.assertRaises(OSError):
+                        clean_transcript._write_null_device(str(devnull_link), "payload")
+
+            # POSIX FIFO must fail closed without hanging both with no reader (ENXIO) and with an active reader (fstat).
+            if hasattr(os, "mkfifo"):
+                fifo_path = Path(tmpdir) / "out.fifo"
+                os.mkfifo(fifo_path)
+                with self.assertRaises(OSError):
+                    clean_transcript._write_null_device(str(fifo_path), "payload")
+
+                reader_fd = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
+                try:
+                    with mock.patch.object(os, "close", wraps=os.close) as fifo_close_spy:
+                        with self.assertRaises(OSError):
+                            clean_transcript._write_null_device(str(fifo_path), "payload")
+                    fifo_close_spy.assert_called_once()
+                finally:
+                    os.close(reader_fd)
+
+            # Non-null POSIX character devices (e.g., PTY slave) must be rejected before os.open() and inside fstat().
+            if os.name == "posix":
+                import pty
+
+                try:
+                    master_fd, slave_fd = pty.openpty()
+                except OSError:
+                    master_fd = slave_fd = None
+                if master_fd is not None and slave_fd is not None:
+                    try:
+                        slave_path = os.ttyname(slave_fd)
+                        with mock.patch.object(os, "open", wraps=os.open) as open_spy:
+                            with self.assertRaises(OSError):
+                                clean_transcript._write_output_file(slave_path, "payload")
+                        open_spy.assert_not_called()
+
+                        with mock.patch.object(os, "close", wraps=os.close) as pty_close_spy:
+                            with self.assertRaises(OSError):
+                                clean_transcript._write_null_device(slave_path, "payload")
+                        pty_close_spy.assert_called_once()
+                    finally:
+                        os.close(slave_fd)
+                        os.close(master_fd)
 
 
 def _fold_block_lines(lines: list[str]) -> str:
